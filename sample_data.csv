@@ -1,0 +1,73 @@
+schema,table,columns,column_comment,data_type,source,logic_desc
+ods_trade,ods_order_info_di,order_id,订单主键ID,BIGINT,MySQL_OMS,Sqoop每日增量同步自oms.t_order
+ods_trade,ods_order_info_di,user_id,下单用户ID,BIGINT,MySQL_OMS,关联用户中心主键
+ods_trade,ods_order_info_di,sku_id,商品SKU编码,STRING,MySQL_OMS,商品主档SKU标识
+ods_trade,ods_order_info_di,order_amt,订单实付金额(元),"DECIMAL(18,2)",MySQL_OMS,原始分转元后保留两位小数
+ods_trade,ods_order_info_di,order_status,订单状态码,INT,MySQL_OMS,1待支付 2已支付 3已发货 4已完成 5已取消
+ods_trade,ods_order_info_di,create_time,下单时间戳,TIMESTAMP,MySQL_OMS,业务库创建时间
+ods_trade,ods_order_info_di,dt,分区日期,STRING,MySQL_OMS,按天分区 yyyy-MM-dd
+ods_trade,ods_payment_log_di,pay_id,支付流水号,STRING,MySQL_Pay,Canal实时同步支付核心库
+ods_trade,ods_payment_log_di,order_id,关联订单ID,BIGINT,MySQL_Pay,对应ods_order_info_di.order_id
+ods_trade,ods_payment_log_di,pay_channel,支付渠道,STRING,MySQL_Pay,WECHAT/ALIPAY/UNIONPAY
+ods_trade,ods_payment_log_di,pay_amt,实付金额,"DECIMAL(18,2)",MySQL_Pay,第三方渠道回调确认金额
+ods_trade,ods_payment_log_di,pay_time,支付完成时间,TIMESTAMP,MySQL_Pay,支付网关回调时间
+ods_behavior,ods_app_click_log_di,event_id,埋点事件唯一ID,STRING,Kafka_AppLog,Flume消费Kafka点击流落盘
+ods_behavior,ods_app_click_log_di,user_id,访客用户ID,BIGINT,Kafka_AppLog,未登录时为0
+ods_behavior,ods_app_click_log_di,page_name,页面路由名称,STRING,Kafka_AppLog,客户端上报页面标识
+ods_behavior,ods_app_click_log_di,device_info,设备扩展属性,"MAP<STRING,STRING>",Kafka_AppLog,JSON解析为KV结构含os与model
+ods_behavior,ods_app_click_log_di,event_ts,事件发生时间,TIMESTAMP,Kafka_AppLog,客户端毫秒时间戳校准
+ods_crm,ods_user_profile_df,user_id,用户全局ID,BIGINT,MySQL_CRM,每日全量快照同步CRM会员库
+ods_crm,ods_user_profile_df,register_channel,注册来源渠道,STRING,MySQL_CRM,APP_STORE/MINI_PROG/WEB
+ods_crm,ods_user_profile_df,city_code,常驻城市编码,STRING,MySQL_CRM,国标行政区划6位码
+ods_crm,ods_user_profile_df,vip_level,会员等级,INT,MySQL_CRM,0普通 1银卡 2金卡 3黑钻
+ods_crm,ods_user_profile_df,tags,原始标签集合,ARRAY<STRING>,MySQL_CRM,CRM系统逗号分隔拆分
+ods_crm,ods_user_profile_df,updated_at,,TIMESTAMP,MySQL_CRM,源库最后更新时间
+dim_pub,dim_user_zip,user_id,用户主键ID,BIGINT,ods_crm.ods_user_profile_df,拉链表主键去重清洗
+dim_pub,dim_user_zip,vip_level,当前会员等级,INT,ods_crm.ods_user_profile_df,按天变更触发拉链闭环
+dim_pub,dim_user_zip,city_name,标准城市名称,STRING,ods_crm.ods_user_profile_df,关联行政区划码表映射中文名
+dim_pub,dim_user_zip,register_channel,规范化注册渠道,STRING,ods_crm.ods_user_profile_df,统一大写并归并长尾渠道为OTHER
+dim_pub,dim_user_zip,start_date,拉链生效日期,STRING,ods_crm.ods_user_profile_df,首次出现或属性变化日期
+dim_pub,dim_user_zip,end_date,拉链失效日期,STRING,ods_crm.ods_user_profile_df,当前有效记录置为9999-12-31
+dim_pub,dim_sku_info_df,sku_id,商品SKU主键,STRING,MySQL_OMS,商品主档每日全量快照
+dim_pub,dim_sku_info_df,category_l1,一级类目名称,STRING,MySQL_OMS,服饰/数码/家居/生鲜
+dim_pub,dim_sku_info_df,brand_name,品牌名称,STRING,MySQL_OMS,去除首尾空格标准化
+dim_pub,dim_sku_info_df,cost_price,采购成本价,"DECIMAL(18,2)",MySQL_OMS,财务核算加权平均成本
+dim_pub,dim_sku_info_df,is_active,,INT,MySQL_OMS,1在售 0下架
+dwd_trade,dwd_order_detail_di,order_id,有效订单ID,BIGINT,ods_trade.ods_order_info_di,过滤测试账号与异常负金额订单
+dwd_trade,dwd_order_detail_di,user_id,下单用户ID,BIGINT,ods_trade.ods_order_info_di,关联dim_pub.dim_user_zip补齐用户属性
+dwd_trade,dwd_order_detail_di,sku_id,商品SKU编码,STRING,ods_trade.ods_order_info_di,关联dim_pub.dim_sku_info_df补齐类目
+dwd_trade,dwd_order_detail_di,category_l1,商品一级类目,STRING,dim_pub.dim_sku_info_df,维表退化字段减少下游JOIN
+dwd_trade,dwd_order_detail_di,pay_channel,实际支付方式,STRING,ods_trade.ods_payment_log_di,左连接支付流水取首次成功支付渠道
+dwd_trade,dwd_order_detail_di,gmv_amt,成交GMV金额,"DECIMAL(18,2)",ods_trade.ods_order_info_di,仅统计order_status IN (2,3,4)
+dwd_trade,dwd_order_detail_di,gross_margin,单笔毛利额,"DECIMAL(18,2)",dim_pub.dim_sku_info_df,order_amt - cost_price
+dwd_trade,dwd_order_detail_di,order_dt,下单日期,STRING,ods_trade.ods_order_info_di,to_date(create_time)
+dwd_behavior,dwd_user_session_di,session_id,会话唯一标识,STRING,ods_behavior.ods_app_click_log_di,同一用户间隔超30分钟切分新会话
+dwd_behavior,dwd_user_session_di,user_id,用户ID,BIGINT,ods_behavior.ods_app_click_log_di,过滤爬虫IP与未登录脏流量
+dwd_behavior,dwd_user_session_di,page_views,会话内PV数,INT,ods_behavior.ods_app_click_log_di,COUNT(event_id)按session聚合
+dwd_behavior,dwd_user_session_di,duration_sec,会话停留时长(秒),DOUBLE,ods_behavior.ods_app_click_log_di,MAX(event_ts) - MIN(event_ts)
+dwd_behavior,dwd_user_session_di,os_type,,STRING,ods_behavior.ods_app_click_log_di,从device_info['os']提取iOS/Android
+dws_user,dws_user_trade_nd,user_id,用户ID,BIGINT,dwd_trade.dwd_order_detail_di,按用户粒度汇总近7/30天交易指标
+dws_user,dws_user_trade_nd,order_cnt_7d,近7天下单次数,INT,dwd_trade.dwd_order_detail_di,COUNT(DISTINCT order_id) WHERE dt>=date_sub(7)
+dws_user,dws_user_trade_nd,gmv_7d,近7天消费金额,"DECIMAL(18,2)",dwd_trade.dwd_order_detail_di,SUM(gmv_amt)近7日窗口
+dws_user,dws_user_trade_nd,gmv_30d,近30天消费金额,"DECIMAL(18,2)",dwd_trade.dwd_order_detail_di,SUM(gmv_amt)近30日窗口
+dws_user,dws_user_trade_nd,top_category,偏好一级类目,STRING,dwd_trade.dwd_order_detail_di,按消费额ROW_NUMBER取Top1类目
+dws_user,dws_user_trade_nd,vip_level,会员等级快照,INT,dim_pub.dim_user_zip,关联当前有效拉链记录
+dws_user,dws_user_active_nd,user_id,用户ID,BIGINT,dwd_behavior.dwd_user_session_di,按用户汇总活跃行为特征
+dws_user,dws_user_active_nd,active_days_30d,近30天活跃天数,INT,dwd_behavior.dwd_user_session_di,COUNT(DISTINCT dt)近30日
+dws_user,dws_user_active_nd,avg_session_sec,平均会话时长(秒),DOUBLE,dwd_behavior.dwd_user_session_di,AVG(duration_sec)剔除超2小时异常值
+dws_user,dws_user_active_nd,total_pv_7d,近7天总浏览量,BIGINT,dwd_behavior.dwd_user_session_di,SUM(page_views)近7日窗口
+dws_trade,dws_category_gmv_1d,dt,统计日期,STRING,dwd_trade.dwd_order_detail_di,按天按类目汇总经营指标
+dws_trade,dws_category_gmv_1d,category_l1,一级类目,STRING,dwd_trade.dwd_order_detail_di,直接取自dwd_order_detail_di
+dws_trade,dws_category_gmv_1d,daily_gmv,当日类目GMV,"DECIMAL(18,2)",dwd_trade.dwd_order_detail_di,SUM(gmv_amt)
+dws_trade,dws_category_gmv_1d,daily_margin,当日类目毛利,"DECIMAL(18,2)",dwd_trade.dwd_order_detail_di,SUM(gross_margin)
+dws_trade,dws_category_gmv_1d,buyer_cnt,当日成交买家数,INT,dwd_trade.dwd_order_detail_di,COUNT(DISTINCT user_id)
+ads_bi,ads_exec_dashboard_1d,dt,报表日期,STRING,dws_trade.dws_category_gmv_1d,高管驾驶舱每日核心指标宽表
+ads_bi,ads_exec_dashboard_1d,total_gmv,全站当日GMV,"DECIMAL(18,2)",dws_trade.dws_category_gmv_1d,SUM(daily_gmv)汇总全类目
+ads_bi,ads_exec_dashboard_1d,margin_rate,综合毛利率,DOUBLE,dws_trade.dws_category_gmv_1d,SUM(daily_margin)/NULLIF(SUM(daily_gmv),0)
+ads_bi,ads_exec_dashboard_1d,dau,日活跃用户数,BIGINT,dws_user.dws_user_active_nd,当日有会话记录的去重用户数
+ads_bi,ads_exec_dashboard_1d,pay_conversion_rate,支付转化率,DOUBLE,dws_user.dws_user_trade_nd,当日成交买家数/DAU
+ads_bi,ads_user_rfm_segment,user_id,用户ID,BIGINT,dws_user.dws_user_trade_nd,RFM价值分层模型输出表
+ads_bi,ads_user_rfm_segment,rfm_score,RFM综合得分,DOUBLE,dws_user.dws_user_trade_nd,基于近30天频次与金额加权标准化
+ads_bi,ads_user_rfm_segment,segment_label,用户价值分群,STRING,dws_user.dws_user_trade_nd,高价值/潜力/挽留/流失四象限
+ads_bi,ads_user_rfm_segment,churn_risk,流失风险系数,DOUBLE,dws_user.dws_user_active_nd,结合active_days_30d与最近下单间隔计算
+ads_bi,ads_user_rfm_segment,recommend_action,,STRING,dws_user.dws_user_trade_nd,运营触达策略建议编码

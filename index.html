@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hive Atlas · 数仓数据字典</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-orb" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">Hive Atlas</h1>
+          <p class="brand-sub" id="dataset-badge">sample_data.csv</p>
+        </div>
+      </div>
+
+      <div class="search-wrap">
+        <svg class="icon-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+          <circle cx="9" cy="9" r="6"></circle>
+          <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round"></path>
+        </svg>
+        <input id="global-search" type="text" placeholder="搜索库名、表名、字段、注释或加工逻辑 (快捷键 /)" autocomplete="off" />
+        <span id="search-count" class="search-count hidden"></span>
+        <button id="search-clear" class="icon-btn hidden" title="清空搜索">✕</button>
+      </div>
+
+      <nav class="perspective-tabs" aria-label="视图切换">
+        <button class="tab-btn active" data-view="3d">3D 拓扑星图</button>
+        <button class="tab-btn" data-view="explorer">字典检索</button>
+        <button class="tab-btn" data-view="analytics">多维统计</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <label class="action-btn" title="上传本地 CSV 数据字典">
+          <input id="csv-upload" type="file" accept=".csv,text/csv" hidden />
+          <span>导入 CSV</span>
+        </label>
+        <button id="btn-reset" class="action-btn ghost" title="恢复内置示例数据">重置</button>
+        <button id="btn-theme" class="action-btn ghost" title="切换深浅主题">◐</button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <!-- 1. 3D 拓扑星图视角 -->
+      <section id="view-3d" class="view-panel active">
+        <canvas id="atlas-canvas"></canvas>
+
+        <div class="hud hud-top-left">
+          <span class="hud-label">空间视角</span>
+          <div class="segmented" id="layout-switcher">
+            <button class="seg-btn active" data-layout="layer">按数仓分层</button>
+            <button class="seg-btn" data-layout="schema">按 Schema 聚类</button>
+            <button class="seg-btn" data-layout="source">按数据源分组</button>
+          </div>
+        </div>
+
+        <div class="hud hud-top-right" id="atlas-summary"></div>
+
+        <div class="hud hud-bottom-left">
+          <div class="control-row">
+            <button id="btn-rotate" class="hud-btn active">自动旋转</button>
+            <button id="btn-particles" class="hud-btn active">血缘粒子</button>
+            <button id="btn-cam-reset" class="hud-btn">重置镜头</button>
+          </div>
+          <div id="atlas-legend" class="legend-strip"></div>
+        </div>
+
+        <div class="hud hud-bottom-right hint-text">
+          拖拽旋转 · 滚轮缩放 · 悬停高亮血缘 · 点击节点查看表结构
+        </div>
+
+        <div id="canvas-tooltip" class="canvas-tooltip hidden"></div>
+      </section>
+
+      <!-- 2. 字典检索视角 -->
+      <section id="view-explorer" class="view-panel">
+        <div class="explorer-toolbar">
+          <div class="filter-group">
+            <select id="filter-layer" aria-label="按分层筛选"></select>
+            <select id="filter-schema" aria-label="按 Schema 筛选"></select>
+            <select id="filter-type" aria-label="按数据类型筛选"></select>
+            <select id="filter-source" aria-label="按数据源筛选"></select>
+            <button id="btn-clear-filters" class="action-btn ghost hidden">清除筛选</button>
+          </div>
+          <div class="segmented" id="explorer-mode">
+            <button class="seg-btn active" data-mode="tables">按表卡片</button>
+            <button class="seg-btn" data-mode="columns">按字段明细</button>
+          </div>
+        </div>
+        <div id="explorer-status" class="explorer-status"></div>
+        <div id="explorer-content" class="explorer-content"></div>
+      </section>
+
+      <!-- 3. 多维统计视角 -->
+      <section id="view-analytics" class="view-panel">
+        <div id="kpi-grid" class="kpi-grid"></div>
+        <div id="charts-grid" class="charts-grid"></div>
+      </section>
+    </main>
+
+    <!-- 表结构详情抽屉 -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="table-drawer" class="drawer" aria-hidden="true">
+      <div class="drawer-header">
+        <div>
+          <div id="drawer-badges" class="drawer-badges"></div>
+          <h2 id="drawer-title" class="drawer-title"></h2>
+        </div>
+        <div class="drawer-header-actions">
+          <button id="btn-focus-3d" class="action-btn">在 3D 中聚焦</button>
+          <button id="btn-close-drawer" class="icon-btn" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div id="drawer-lineage" class="drawer-lineage"></div>
+      <div class="drawer-search-bar">
+        <input id="drawer-col-filter" type="text" placeholder="在当前表中过滤字段名、注释或逻辑..." />
+      </div>
+      <div id="drawer-columns" class="drawer-columns"></div>
+    </aside>
+  </div>
+
+  <script src="scene3d.js"></script>
+  <script src="explorer.js"></script>
+  <script src="analytics.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
