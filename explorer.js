@@ -14,6 +14,30 @@
     return safe.replace(new RegExp("(" + escaped + ")", "gi"), "<mark>$1</mark>");
   }
 
+  function hexToRgba(hex, alpha) {
+    var clean = String(hex || "").replace("#", "");
+    if (clean.length === 3) {
+      clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+    }
+    if (clean.length !== 6) return "rgba(148,163,184," + alpha + ")";
+    var r = parseInt(clean.slice(0, 2), 16);
+    var g = parseInt(clean.slice(2, 4), 16);
+    var b = parseInt(clean.slice(4, 6), 16);
+    if (isNaN(r) || isNaN(g) || isNaN(b)) return "rgba(148,163,184," + alpha + ")";
+    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  }
+
+  function buildLayerColorMap(layers) {
+    var map = {};
+    (layers || []).forEach(function (l) { map[l.id] = l.color; });
+    return map;
+  }
+
+  function layerBadgeStyle(layerId, layerColorMap) {
+    var hex = layerColorMap[layerId] || "#94a3b8";
+    return "color:" + hex + ";background:" + hexToRgba(hex, 0.14) + ";border-color:" + hexToRgba(hex, 0.34) + ";";
+  }
+
   function renderSelectOptions(selectEl, label, values, currentVal) {
     var html = '<option value="">全部' + label + "</option>";
     values.forEach(function (v) {
@@ -31,6 +55,7 @@
       if (f.schema && c.schema !== f.schema) return false;
       if (f.type && c.data_type !== f.type) return false;
       if (f.source && c.source !== f.source) return false;
+      if (f.addedIn && c.added_in !== f.addedIn) return false;
       if (!q) return true;
       var hay = (c.schema + " " + c.table + " " + c.columns + " " + c.column_comment + " " + c.data_type + " " + c.source + " " + c.logic_desc).toLowerCase();
       return hay.indexOf(q) !== -1;
@@ -41,7 +66,7 @@
 
     var statusEl = document.getElementById("explorer-status");
     statusEl.textContent = "匹配 " + filteredTables.length + " 张表 · " + filteredCols.length + " 个字段";
-    var hasFilter = Boolean(f.layer || f.schema || f.type || f.source);
+    var hasFilter = Boolean(f.layer || f.schema || f.type || f.source || f.addedIn);
     document.getElementById("btn-clear-filters").classList.toggle("hidden", !hasFilter);
 
     var container = document.getElementById("explorer-content");
@@ -50,6 +75,11 @@
       return;
     }
 
+    var hasSource = state.data.stats.has_source !== false;
+    var hasLogic = state.data.stats.has_logic !== false;
+    var hasVersion = Boolean(state.data.version);
+    var layerColorMap = buildLayerColorMap(state.data.layers);
+
     if (state.explorerMode === "tables") {
       var colsByTable = {};
       filteredCols.forEach(function (c) {
@@ -57,13 +87,26 @@
       });
       container.innerHTML = '<div class="cards-grid">' + filteredTables.map(function (t) {
         var preview = (colsByTable[t.id] || []).slice(0, 8).join(", ");
+        var verBadges = "";
+        if (t.added_in) {
+          if (t.is_new_in_version) {
+            verBadges = '<div class="card-ver-row"><span class="badge badge-new">NEW · ' + escapeHtml(t.added_in) + '</span></div>';
+          } else {
+            verBadges =
+              '<div class="card-ver-row">' +
+                '<span class="badge badge-ver">首见 ' + escapeHtml(t.added_in) + '</span>' +
+                (t.new_columns_in_version > 0 ? ('<span class="badge badge-mod">+' + t.new_columns_in_version + ' 字段</span>') : '') +
+              '</div>';
+          }
+        }
         return (
           '<article class="table-card" data-table-id="' + escapeHtml(t.id) + '">' +
             '<div class="card-head">' +
               '<div><div class="card-schema">' + highlightText(t.schema, state.query) + '</div>' +
               '<div class="card-title">' + highlightText(t.table, state.query) + '</div></div>' +
-              '<span class="badge badge-layer-' + escapeHtml(t.layer) + '">' + escapeHtml(t.layer) + '</span>' +
+              '<span class="badge" style="' + layerBadgeStyle(t.layer, layerColorMap) + '">' + escapeHtml(t.layer) + '</span>' +
             '</div>' +
+            verBadges +
             '<div class="card-cols-preview mono">' + highlightText(preview, state.query) + '</div>' +
             '<div class="card-meta">' +
               '<span>' + t.column_count + ' 字段 · 注释率 ' + t.comment_coverage + '%</span>' +
@@ -75,9 +118,15 @@
     } else {
       container.innerHTML =
         '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-        "<th>Schema</th><th>Table</th><th>Column</th><th>数据类型</th><th>字段注释</th><th>来源</th><th>加工逻辑</th>" +
+        "<th>Schema</th><th>Table</th><th>Column</th><th>数据类型</th><th>字段注释</th>" +
+        (hasVersion ? "<th>新增版本</th>" : "") +
+        (hasSource ? "<th>来源</th>" : "") +
+        (hasLogic ? "<th>加工逻辑</th>" : "") +
         "</tr></thead><tbody>" +
         filteredCols.map(function (c) {
+          var verCell = hasVersion
+            ? ('<td><span class="badge ' + (c.is_new_in_version ? 'badge-new' : 'badge-ver') + '">' + escapeHtml(c.added_in || "—") + '</span></td>')
+            : "";
           return (
             '<tr data-table-id="' + escapeHtml(c.table_id) + '" style="cursor:pointer">' +
               '<td class="mono">' + highlightText(c.schema, state.query) + "</td>" +
@@ -85,8 +134,9 @@
               '<td class="mono">' + highlightText(c.columns, state.query) + "</td>" +
               '<td><span class="badge">' + highlightText(c.data_type, state.query) + "</span></td>" +
               "<td>" + (c.column_comment ? highlightText(c.column_comment, state.query) : '<span style="color:var(--muted)">—</span>') + "</td>" +
-              '<td class="mono">' + highlightText(c.source, state.query) + "</td>" +
-              "<td>" + highlightText(c.logic_desc, state.query) + "</td>" +
+              verCell +
+              (hasSource ? ('<td class="mono">' + highlightText(c.source, state.query) + "</td>") : "") +
+              (hasLogic ? ("<td>" + highlightText(c.logic_desc, state.query) + "</td>") : "") +
             "</tr>"
           );
         }).join("") +
@@ -109,23 +159,66 @@
   function renderDrawer(tableId, state, actions) {
     var table = state.data.tables.find(function (t) { return t.id === tableId; });
     if (!table) return;
+    var hasSource = state.data.stats.has_source !== false;
+    var hasLogic = state.data.stats.has_logic !== false;
+    var hasVersion = Boolean(state.data.version);
+    var layerColorMap = buildLayerColorMap(state.data.layers);
     document.getElementById("drawer-title").textContent = table.id;
     document.getElementById("drawer-badges").innerHTML =
-      '<span class="badge badge-layer-' + escapeHtml(table.layer) + '">' + escapeHtml(table.layer) + "</span>" +
+      '<span class="badge" style="' + layerBadgeStyle(table.layer, layerColorMap) + '">' + escapeHtml(table.layer) + "</span>" +
       '<span class="badge">' + table.column_count + " 字段</span>" +
       '<span class="badge">注释完整率 ' + table.comment_coverage + "%</span>" +
-      '<span class="badge">来源 ' + escapeHtml(table.primary_source) + "</span>";
+      (table.added_in ? ('<span class="badge ' + (table.is_new_in_version ? 'badge-new' : 'badge-ver') + '">新增于 ' + escapeHtml(table.added_in) + "</span>") : "") +
+      (table.new_columns_in_version > 0 ? ('<span class="badge badge-mod">本版 +' + table.new_columns_in_version + " 列</span>") : "") +
+      (hasSource ? ('<span class="badge">来源 ' + escapeHtml(table.primary_source) + "</span>") : "");
 
-    var upstream = state.data.edges.filter(function (e) { return e.target === tableId; }).map(function (e) { return e.source; });
-    var downstream = state.data.edges.filter(function (e) { return e.source === tableId; }).map(function (e) { return e.target; });
-    var lineageHtml =
-      '<div class="lineage-row"><span style="color:var(--muted)">上游依赖:</span>' +
-      (upstream.length ? upstream.map(function (id) { return '<button class="lineage-chip" data-jump="' + escapeHtml(id) + '">' + escapeHtml(id) + "</button>"; }).join("") : '<span style="color:var(--muted)">外部接入源 (' + escapeHtml(table.primary_source) + ")</span>") +
-      '</div><div class="lineage-row"><span style="color:var(--muted)">下游产出:</span>' +
-      (downstream.length ? downstream.map(function (id) { return '<button class="lineage-chip" data-jump="' + escapeHtml(id) + '">' + escapeHtml(id) + "</button>"; }).join("") : '<span style="color:var(--muted)">终端应用表</span>') +
-      "</div>";
+    var upstream = state.data.edges
+      .filter(function (e) { return (!e.kind || e.kind === "lineage") && e.target === tableId; })
+      .map(function (e) { return e.source; });
+    var downstream = state.data.edges
+      .filter(function (e) { return (!e.kind || e.kind === "lineage") && e.source === tableId; })
+      .map(function (e) { return e.target; });
+    var keyLinks = state.data.edges
+      .filter(function (e) { return e.kind === "key" && (e.source === tableId || e.target === tableId); })
+      .map(function (e) {
+        return {
+          id: e.source === tableId ? e.target : e.source,
+          keys: e.keys || []
+        };
+      });
+
+    var lineageCount = state.data.stats.lineage_edge_count || 0;
+    var lineageParts = [];
+    if (lineageCount > 0 || upstream.length || downstream.length) {
+      lineageParts.push(
+        '<div class="lineage-row"><span style="color:var(--muted)">上游依赖:</span>' +
+        (upstream.length
+          ? upstream.map(function (id) { return '<button class="lineage-chip" data-jump="' + escapeHtml(id) + '">' + escapeHtml(id) + "</button>"; }).join("")
+          : '<span style="color:var(--muted)">外部接入源 (' + escapeHtml(table.primary_source) + ")</span>") +
+        "</div>"
+      );
+      lineageParts.push(
+        '<div class="lineage-row"><span style="color:var(--muted)">下游产出:</span>' +
+        (downstream.length
+          ? downstream.map(function (id) { return '<button class="lineage-chip" data-jump="' + escapeHtml(id) + '">' + escapeHtml(id) + "</button>"; }).join("")
+          : '<span style="color:var(--muted)">终端应用表</span>') +
+        "</div>"
+      );
+    }
+    if (keyLinks.length > 0 || lineageCount === 0) {
+      lineageParts.push(
+        '<div class="lineage-row"><span style="color:var(--muted)">字段关联:</span>' +
+        (keyLinks.length
+          ? keyLinks.map(function (item) {
+              var keyText = item.keys.length ? (" (" + escapeHtml(item.keys.join(", ")) + ")") : "";
+              return '<button class="lineage-chip lineage-chip-key" data-jump="' + escapeHtml(item.id) + '">' + escapeHtml(item.id) + keyText + "</button>";
+            }).join("")
+          : '<span style="color:var(--muted)">暂无关联表</span>') +
+        "</div>"
+      );
+    }
     var lineageEl = document.getElementById("drawer-lineage");
-    lineageEl.innerHTML = lineageHtml;
+    lineageEl.innerHTML = lineageParts.join("");
     lineageEl.querySelectorAll("[data-jump]").forEach(function (chip) {
       chip.addEventListener("click", function () { actions.openDrawer(chip.getAttribute("data-jump")); });
     });
@@ -138,13 +231,21 @@
         return (c.columns + " " + c.column_comment + " " + c.data_type + " " + c.logic_desc).toLowerCase().indexOf(k) !== -1;
       });
       document.getElementById("drawer-columns").innerHTML =
-        '<table class="data-table"><thead><tr><th>字段</th><th>类型</th><th>注释</th><th>加工逻辑</th></tr></thead><tbody>' +
+        '<table class="data-table"><thead><tr><th>字段</th><th>类型</th><th>注释</th>' +
+        (hasVersion ? "<th>新增版本</th>" : "") +
+        (hasLogic ? "<th>加工逻辑</th>" : "") +
+        "</tr></thead><tbody>" +
         list.map(function (c) {
+          var verCell = hasVersion
+            ? ('<td><span class="badge ' + (c.is_new_in_version ? 'badge-new' : 'badge-ver') + '">' + escapeHtml(c.added_in || "—") + '</span></td>')
+            : "";
           return (
             "<tr><td class='mono'><strong>" + highlightText(c.columns, filterInput.value) + "</strong></td>" +
             "<td class='mono'>" + escapeHtml(c.data_type) + "</td>" +
             "<td>" + (c.column_comment ? highlightText(c.column_comment, filterInput.value) : '<span style="color:var(--muted)">缺失</span>') + "</td>" +
-            "<td>" + highlightText(c.logic_desc, filterInput.value) + "</td></tr>"
+            verCell +
+            (hasLogic ? ("<td>" + highlightText(c.logic_desc, filterInput.value) + "</td>") : "") +
+            "</tr>"
           );
         }).join("") +
         "</tbody></table>";

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hive Atlas · 数仓数据字典</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -31,9 +31,11 @@
         <button class="tab-btn active" data-view="3d">3D 拓扑星图</button>
         <button class="tab-btn" data-view="explorer">字典检索</button>
         <button class="tab-btn" data-view="analytics">多维统计</button>
+        <button class="tab-btn" data-view="versions">版本变更</button>
       </nav>
 
       <div class="topbar-actions">
+        <select id="version-switcher" class="version-select hidden" aria-label="切换版本" title="切换历史 CSV 快照版本"></select>
         <label class="action-btn" title="上传本地 CSV 数据字典">
           <input id="csv-upload" type="file" accept=".csv,text/csv" hidden />
           <span>导入 CSV</span>
@@ -51,9 +53,9 @@
         <div class="hud hud-top-left">
           <span class="hud-label">空间视角</span>
           <div class="segmented" id="layout-switcher">
-            <button class="seg-btn active" data-layout="layer">按数仓分层</button>
+            <button class="seg-btn active" data-layout="layer">按分层视图</button>
             <button class="seg-btn" data-layout="schema">按 Schema 聚类</button>
-            <button class="seg-btn" data-layout="source">按数据源分组</button>
+            <button id="layout-third-btn" class="seg-btn" data-layout="source">按数据源分组</button>
           </div>
         </div>
 
@@ -64,12 +66,18 @@
             <button id="btn-rotate" class="hud-btn active">自动旋转</button>
             <button id="btn-particles" class="hud-btn active">血缘粒子</button>
             <button id="btn-cam-reset" class="hud-btn">重置镜头</button>
+            <div class="edge-mode-group hidden" id="edge-mode-switcher" aria-label="连线模式">
+              <button class="hud-btn" data-edge-mode="lineage">血缘</button>
+              <button class="hud-btn" data-edge-mode="key">字段关联</button>
+              <button class="hud-btn" data-edge-mode="all">全部</button>
+            </div>
+            <select id="hud-version-highlight" class="hud-select hidden" aria-label="按新增版本高亮" title="高亮指定版本新增的表和字段"></select>
           </div>
           <div id="atlas-legend" class="legend-strip"></div>
         </div>
 
         <div class="hud hud-bottom-right hint-text">
-          拖拽旋转 · 滚轮缩放 · 悬停高亮血缘 · 点击节点查看表结构
+          拖拽旋转 · 滚轮/双指缩放 · 悬停高亮血缘 · 点击节点查看表结构
         </div>
 
         <div id="canvas-tooltip" class="canvas-tooltip hidden"></div>
@@ -83,6 +91,7 @@
             <select id="filter-schema" aria-label="按 Schema 筛选"></select>
             <select id="filter-type" aria-label="按数据类型筛选"></select>
             <select id="filter-source" aria-label="按数据源筛选"></select>
+            <select id="filter-added-in" class="hidden" aria-label="按新增版本筛选"></select>
             <button id="btn-clear-filters" class="action-btn ghost hidden">清除筛选</button>
           </div>
           <div class="segmented" id="explorer-mode">
@@ -98,6 +107,11 @@
       <section id="view-analytics" class="view-panel">
         <div id="kpi-grid" class="kpi-grid"></div>
         <div id="charts-grid" class="charts-grid"></div>
+      </section>
+
+      <!-- 4. 版本变更视角 -->
+      <section id="view-versions" class="view-panel">
+        <div id="versions-content"></div>
       </section>
     </main>
 
@@ -122,9 +136,10 @@
     </aside>
   </div>
 
-  <script src="scene3d.js"></script>
-  <script src="explorer.js"></script>
-  <script src="analytics.js"></script>
-  <script src="app.js"></script>
+  <script src="scene3d.js?v=5"></script>
+  <script src="explorer.js?v=4"></script>
+  <script src="analytics.js?v=5"></script>
+  <script src="versions.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

@@ -1,13 +1,4 @@
 (function (global) {
-  var LAYER_COLORS = {
-    ODS: "var(--ods)",
-    DIM: "var(--dim)",
-    DWD: "var(--dwd)",
-    DWS: "var(--dws)",
-    ADS: "var(--ads)",
-    OTHER: "var(--other)"
-  };
-
   function countBy(items, keyFn) {
     var map = {};
     items.forEach(function (item) {
@@ -19,7 +10,7 @@
       .sort(function (a, b) { return b.value - a.value; });
   }
 
-  function buildBarPanel(title, hint, rows, filterKey, colorFn, onDrill) {
+  function buildBarPanel(title, hint, rows, filterKey, colorFn, onDrill, drillMode) {
     var maxVal = Math.max.apply(null, rows.map(function (r) { return r.value; }).concat([1]));
     var card = document.createElement("div");
     card.className = "chart-card";
@@ -41,7 +32,7 @@
     if (onDrill && filterKey) {
       card.querySelectorAll(".bar-row").forEach(function (el) {
         el.addEventListener("click", function () {
-          onDrill(el.getAttribute("data-key"), el.getAttribute("data-val"));
+          onDrill(el.getAttribute("data-key"), el.getAttribute("data-val"), drillMode);
         });
       });
     }
@@ -50,11 +41,20 @@
 
   function renderAnalytics(data, onDrill) {
     var s = data.stats;
+    var layerColorMap = {};
+    (data.layers || []).forEach(function (l) { layerColorMap[l.id] = l.color; });
+    var lineageCnt = s.lineage_edge_count || 0;
+    var keyCnt = s.key_edge_count || 0;
+    var edgeKpi = (lineageCnt > 0 && keyCnt > 0)
+      ? { label: "血缘 / 关联", value: lineageCnt + " / " + keyCnt }
+      : (lineageCnt > 0
+        ? { label: "血缘连线数", value: lineageCnt }
+        : { label: "字段关联数", value: keyCnt });
     document.getElementById("kpi-grid").innerHTML = [
       { label: "数据表总数", value: s.table_count },
       { label: "字段总数量", value: s.column_count },
       { label: "Schema 库数", value: s.schema_count },
-      { label: "血缘连线数", value: s.edge_count },
+      edgeKpi,
       { label: "字段注释完整率", value: s.comment_coverage + "%" }
     ].map(function (k) {
       return '<div class="kpi-card"><div class="kpi-label">' + k.label + '</div><div class="kpi-value">' + k.value + "</div></div>";
@@ -64,17 +64,22 @@
     grid.innerHTML = "";
 
     var byLayer = countBy(data.tables, function (t) { return t.layer; });
-    grid.appendChild(buildBarPanel("按数仓分层统计 (表数)", "点击下钻检索", byLayer, "layer", function (l) {
-      return LAYER_COLORS[l] || "var(--accent)";
-    }, onDrill));
+    grid.appendChild(buildBarPanel("按 Layer 统计 (表数)", "点击下钻检索", byLayer, "layer", function (l) {
+      return layerColorMap[l] || "var(--accent)";
+    }, onDrill, "tables"));
+
+    var byLayerCols = countBy(data.columns, function (c) { return c.layer; });
+    grid.appendChild(buildBarPanel("按 Layer 统计 (字段数)", "点击下钻检索", byLayerCols, "layer", function (l) {
+      return layerColorMap[l] || "var(--accent)";
+    }, onDrill, "columns"));
 
     var bySchema = countBy(data.columns, function (c) { return c.schema; });
-    grid.appendChild(buildBarPanel("按 Schema 统计 (字段数)", "点击下钻检索", bySchema, "schema", null, onDrill));
+    grid.appendChild(buildBarPanel("按 Schema 统计 (字段数)", "点击下钻检索", bySchema, "schema", null, onDrill, "columns"));
 
     var byType = countBy(data.columns, function (c) { return c.data_type; });
     grid.appendChild(buildBarPanel("字段数据类型分布", "点击下钻检索", byType, "type", function () {
       return "var(--dwd)";
-    }, onDrill));
+    }, onDrill, "columns"));
 
     var schemaCovMap = {};
     data.columns.forEach(function (c) {
@@ -92,6 +97,13 @@
       var pct = item ? (item.ok * 100) / item.total : 100;
       return pct < 90 ? "var(--ads)" : "var(--dwd)";
     }, onDrill));
+
+    if ((s.added_in_versions || []).length > 1) {
+      var byAddedIn = countBy(data.columns, function (c) { return c.added_in; });
+      grid.appendChild(buildBarPanel("按新增版本统计 (字段数)", "点击下钻检索", byAddedIn, "addedIn", function () {
+        return "var(--new)";
+      }, onDrill, "columns"));
+    }
   }
 
   global.AnalyticsUI = { renderAnalytics: renderAnalytics };

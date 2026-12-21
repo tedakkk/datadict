@@ -1,20 +1,22 @@
 (function () {
+  var FILTER_EL_IDS = {
+    layer: "filter-layer",
+    schema: "filter-schema",
+    type: "filter-type",
+    source: "filter-source",
+    addedIn: "filter-added-in"
+  };
+
   var state = {
     data: null,
     view: "3d",
     query: "",
+    edgeMode: "all",
+    highlightVersion: "",
     explorerMode: "tables",
-    filters: { layer: "", schema: "", type: "", source: "" },
+    filters: { layer: "", schema: "", type: "", source: "", addedIn: "" },
     drawerTableId: null
   };
-
-  var LAYER_LEGEND = [
-    { name: "ODS 贴源层", color: "var(--ods)" },
-    { name: "DIM 维度层", color: "var(--dim)" },
-    { name: "DWD 明细层", color: "var(--dwd)" },
-    { name: "DWS 汇总层", color: "var(--dws)" },
-    { name: "ADS 应用层", color: "var(--ads)" }
-  ];
 
   var scene = new HiveScene3D(
     document.getElementById("atlas-canvas"),
@@ -44,6 +46,39 @@
     document.getElementById("drawer-backdrop").classList.add("hidden");
   }
 
+  function selectVersion(ver, onDone) {
+    fetch("/api/versions/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: ver === "__sample__" ? null : ver })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.error) alert(res.error);
+        else {
+          closeDrawer();
+          hydrate(res);
+          if (typeof onDone === "function") onDone();
+        }
+      });
+  }
+
+  function deleteVersion(ver) {
+    fetch("/api/versions/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: ver })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.error) alert(res.error);
+        else {
+          closeDrawer();
+          hydrate(res);
+        }
+      });
+  }
+
   var actions = {
     openDrawer: openDrawer,
     focus3D: function (tableId) {
@@ -51,6 +86,22 @@
       switchView("3d");
       scene.focusTable(tableId);
       document.getElementById("btn-rotate").classList.remove("active");
+    },
+    selectVersion: function (ver) { selectVersion(ver); },
+    deleteVersion: deleteVersion,
+    highlightVersionIn3D: function (ver) {
+      var apply = function () {
+        state.highlightVersion = ver || "";
+        var sel = document.getElementById("hud-version-highlight");
+        if (sel) sel.value = state.highlightVersion;
+        scene.setHighlightVersion(state.highlightVersion);
+        switchView("3d");
+      };
+      if (state.data && state.data.version !== ver) {
+        selectVersion(ver, apply);
+      } else {
+        apply();
+      }
     }
   };
 
@@ -77,34 +128,128 @@
 
   function hydrate(data) {
     state.data = data;
-    document.getElementById("dataset-badge").textContent = data.filename + " · " + data.stats.table_count + " 表 / " + data.stats.column_count + " 字段";
-    document.getElementById("atlas-summary").innerHTML =
-      '<span class="stat-pill">表<b>' + data.stats.table_count + "</b></span>" +
-      '<span class="stat-pill">字段<b>' + data.stats.column_count + "</b></span>" +
-      '<span class="stat-pill">血缘<b>' + data.stats.edge_count + "</b></span>" +
-      '<span class="stat-pill">注释率<b>' + data.stats.comment_coverage + "%</b></span>";
+    var s = data.stats;
+    var hasSource = s.has_source !== false;
+    var lineageCnt = s.lineage_edge_count || 0;
+    var keyCnt = s.key_edge_count || 0;
+    state.edgeMode = s.default_edge_mode || "all";
 
-    document.getElementById("atlas-legend").innerHTML = LAYER_LEGEND.map(function (l) {
-      return '<span class="legend-item"><i class="legend-dot" style="background:' + l.color + '"></i>' + l.name + "</span>";
+    var versions = data.versions || [];
+    var addedInVersions = s.added_in_versions || [];
+    var verSuffix = data.version ? (" · " + data.version) : "";
+    document.getElementById("dataset-badge").textContent = data.filename + verSuffix + " · " + s.table_count + " 表 / " + s.column_count + " 字段";
+
+    var verSelect = document.getElementById("version-switcher");
+    if (versions.length > 0) {
+      var verOpts = versions.slice().reverse().map(function (v) {
+        var sel = v.id === data.version ? " selected" : "";
+        return '<option value="' + v.id.replace(/"/g, "&quot;") + '"' + sel + ">" + v.label + " (" + v.table_count + " 表)</option>";
+      }).join("");
+      verOpts += '<option value="__sample__"' + (!data.version ? " selected" : "") + ">内置示例 (sample_data.csv)</option>";
+      verSelect.innerHTML = verOpts;
+      verSelect.classList.remove("hidden");
+    } else {
+      verSelect.classList.add("hidden");
+    }
+
+    var summaryParts = [
+      '<span class="stat-pill">表<b>' + s.table_count + "</b></span>",
+      '<span class="stat-pill">字段<b>' + s.column_count + "</b></span>"
+    ];
+    if (lineageCnt > 0) summaryParts.push('<span class="stat-pill">血缘<b>' + lineageCnt + "</b></span>");
+    if (keyCnt > 0 || lineageCnt === 0) summaryParts.push('<span class="stat-pill">关联<b>' + keyCnt + "</b></span>");
+    if (s.new_table_count > 0 || s.new_column_count > 0) {
+      summaryParts.push('<span class="stat-pill">本版新增<b>+' + s.new_table_count + " 表 / +" + s.new_column_count + " 列</b></span>");
+    }
+    summaryParts.push('<span class="stat-pill">注释率<b>' + s.comment_coverage + "%</b></span>");
+    document.getElementById("atlas-summary").innerHTML = summaryParts.join("");
+
+    document.getElementById("atlas-legend").innerHTML = (data.layers || []).map(function (l) {
+      return '<span class="legend-item"><i class="legend-dot" style="background:' + l.color + '"></i>' + l.label + "</span>";
     }).join("");
 
     var uniq = function (fn) {
       return Array.from(new Set(data.columns.map(fn).filter(Boolean))).sort();
     };
-    ExplorerUI.renderSelectOptions(document.getElementById("filter-layer"), "分层", ["ODS", "DIM", "DWD", "DWS", "ADS", "OTHER"], state.filters.layer);
-    ExplorerUI.renderSelectOptions(document.getElementById("filter-schema"), "Schema", uniq(function (c) { return c.schema; }), state.filters.schema);
-    ExplorerUI.renderSelectOptions(document.getElementById("filter-type"), "数据类型", uniq(function (c) { return c.data_type; }), state.filters.type);
-    ExplorerUI.renderSelectOptions(document.getElementById("filter-source"), "数据源", uniq(function (c) { return c.source; }), state.filters.source);
+    var layerIds = (data.layers || []).map(function (l) { return l.id; });
+    var schemas = uniq(function (c) { return c.schema; });
+    var types = uniq(function (c) { return c.data_type; });
+    var sources = uniq(function (c) { return c.source; });
 
-    scene.setData(data.tables, data.edges);
+    if (state.filters.layer && layerIds.indexOf(state.filters.layer) === -1) state.filters.layer = "";
+    if (state.filters.schema && schemas.indexOf(state.filters.schema) === -1) state.filters.schema = "";
+    if (state.filters.type && types.indexOf(state.filters.type) === -1) state.filters.type = "";
+    if (!hasSource || (state.filters.source && sources.indexOf(state.filters.source) === -1)) state.filters.source = "";
+    if (state.filters.addedIn && addedInVersions.indexOf(state.filters.addedIn) === -1) state.filters.addedIn = "";
+    if (state.highlightVersion && addedInVersions.indexOf(state.highlightVersion) === -1) state.highlightVersion = "";
+
+    ExplorerUI.renderSelectOptions(document.getElementById("filter-layer"), "分层", layerIds, state.filters.layer);
+    ExplorerUI.renderSelectOptions(document.getElementById("filter-schema"), "Schema", schemas, state.filters.schema);
+    ExplorerUI.renderSelectOptions(document.getElementById("filter-type"), "数据类型", types, state.filters.type);
+    var sourceSelect = document.getElementById("filter-source");
+    ExplorerUI.renderSelectOptions(sourceSelect, "数据源", sources, state.filters.source);
+    sourceSelect.classList.toggle("hidden", !hasSource);
+    var addedInSelect = document.getElementById("filter-added-in");
+    ExplorerUI.renderSelectOptions(addedInSelect, "新增版本", addedInVersions, state.filters.addedIn);
+    addedInSelect.classList.toggle("hidden", addedInVersions.length === 0);
+
+    var hudVerSel = document.getElementById("hud-version-highlight");
+    if (addedInVersions.length > 0) {
+      hudVerSel.innerHTML =
+        '<option value="">高亮新增版本: 关</option>' +
+        addedInVersions.slice().reverse().map(function (v) {
+          return '<option value="' + v.replace(/"/g, "&quot;") + '"' + (v === state.highlightVersion ? " selected" : "") + ">高亮 " + v + " 新增</option>";
+        }).join("");
+      hudVerSel.classList.remove("hidden");
+    } else {
+      hudVerSel.classList.add("hidden");
+    }
+
+    var thirdBtn = document.getElementById("layout-third-btn");
+    if (hasSource) {
+      thirdBtn.setAttribute("data-layout", "source");
+      thirdBtn.textContent = "按数据源分组";
+    } else {
+      thirdBtn.setAttribute("data-layout", "prefix");
+      thirdBtn.textContent = "按表前缀分组";
+      if (scene.layout === "source") {
+        scene.layout = "layer";
+        document.querySelectorAll("#layout-switcher .seg-btn").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-layout") === "layer");
+        });
+      }
+    }
+
+    var edgeSwitcher = document.getElementById("edge-mode-switcher");
+    var bothEdgeTypes = lineageCnt > 0 && keyCnt > 0;
+    edgeSwitcher.classList.toggle("hidden", !bothEdgeTypes);
+    edgeSwitcher.querySelectorAll("[data-edge-mode]").forEach(function (btn) {
+      var mode = btn.getAttribute("data-edge-mode");
+      var show = (mode === "lineage" && lineageCnt > 0) || (mode === "key" && keyCnt > 0) || (mode === "all" && bothEdgeTypes);
+      btn.classList.toggle("hidden", !show);
+      btn.classList.toggle("active", mode === state.edgeMode);
+    });
+
+    scene.setData(data.tables, data.edges, data.layers, data.stats);
+    scene.setHighlightVersion(state.highlightVersion);
     updateSearch();
-    AnalyticsUI.renderAnalytics(data, function (key, val) {
-      state.filters = { layer: "", schema: "", type: "", source: "" };
+    AnalyticsUI.renderAnalytics(data, function (key, val, mode) {
+      state.filters = { layer: "", schema: "", type: "", source: "", addedIn: "" };
       state.filters[key] = val;
-      document.getElementById("filter-" + key).value = val;
+      if (mode === "tables" || mode === "columns") {
+        state.explorerMode = mode;
+        document.querySelectorAll("#explorer-mode .seg-btn").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-mode") === mode);
+        });
+      }
+      Object.keys(FILTER_EL_IDS).forEach(function (k) {
+        var el = document.getElementById(FILTER_EL_IDS[k]);
+        if (el) el.value = k === key ? val : "";
+      });
       ExplorerUI.renderExplorer(state, actions);
       switchView("explorer");
     });
+    if (window.VersionsUI) VersionsUI.renderVersions(state, actions);
   }
 
   document.querySelectorAll(".tab-btn").forEach(function (btn) {
@@ -117,6 +262,16 @@
       scene.setLayout(btn.getAttribute("data-layout"));
     });
   });
+  document.querySelectorAll("#edge-mode-switcher [data-edge-mode]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var mode = btn.getAttribute("data-edge-mode");
+      state.edgeMode = mode;
+      document.querySelectorAll("#edge-mode-switcher [data-edge-mode]").forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-edge-mode") === mode);
+      });
+      scene.setEdgeMode(mode);
+    });
+  });
   document.querySelectorAll("#explorer-mode .seg-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
       document.querySelectorAll("#explorer-mode .seg-btn").forEach(function (b) { b.classList.remove("active"); });
@@ -126,16 +281,23 @@
     });
   });
 
-  ["layer", "schema", "type", "source"].forEach(function (key) {
-    document.getElementById("filter-" + key).addEventListener("change", function (e) {
+  Object.keys(FILTER_EL_IDS).forEach(function (key) {
+    document.getElementById(FILTER_EL_IDS[key]).addEventListener("change", function (e) {
       state.filters[key] = e.target.value;
       ExplorerUI.renderExplorer(state, actions);
     });
   });
   document.getElementById("btn-clear-filters").addEventListener("click", function () {
-    state.filters = { layer: "", schema: "", type: "", source: "" };
-    ["layer", "schema", "type", "source"].forEach(function (k) { document.getElementById("filter-" + k).value = ""; });
+    state.filters = { layer: "", schema: "", type: "", source: "", addedIn: "" };
+    Object.keys(FILTER_EL_IDS).forEach(function (k) { document.getElementById(FILTER_EL_IDS[k]).value = ""; });
     ExplorerUI.renderExplorer(state, actions);
+  });
+  document.getElementById("version-switcher").addEventListener("change", function (e) {
+    selectVersion(e.target.value);
+  });
+  document.getElementById("hud-version-highlight").addEventListener("change", function (e) {
+    state.highlightVersion = e.target.value;
+    scene.setHighlightVersion(state.highlightVersion);
   });
 
   var searchInput = document.getElementById("global-search");
