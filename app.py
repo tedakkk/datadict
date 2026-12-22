@@ -5,6 +5,7 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, unquote, urlparse
 
+from filter_store import FilterRuleStore
 from version_store import VersionStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -325,6 +326,8 @@ def load_sample_data():
 
 VERSIONS_DIR = os.environ.get("DATADICT_VERSIONS_DIR") or os.path.join(BASE_DIR, "versions")
 VERSION_STORE = VersionStore(VERSIONS_DIR, parse_csv_text)
+RULES_PATH = os.environ.get("DATADICT_RULES_PATH") or os.path.join(VERSIONS_DIR, "filter_rules.json")
+FILTER_STORE = FilterRuleStore(RULES_PATH)
 
 
 def get_current_payload(version_id=None):
@@ -382,6 +385,9 @@ class DataDictHandler(SimpleHTTPRequestHandler):
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
             return
+        if route == "/api/filter-rules":
+            self._send_json(200, FILTER_STORE.list_rules())
+            return
         if route == "/api/versions":
             active, summaries = VERSION_STORE.list_summaries()
             self._send_json(200, {"active_version": active, "versions": summaries})
@@ -438,6 +444,36 @@ class DataDictHandler(SimpleHTTPRequestHandler):
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
             return
+        if route == "/api/filter-rules":
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"error": "无效的 JSON 请求体"})
+                return
+            try:
+                self._send_json(200, FILTER_STORE.save_rule(body))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+        if route == "/api/filter-rules/select":
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"error": "无效的 JSON 请求体"})
+                return
+            try:
+                self._send_json(200, FILTER_STORE.select_rule(body.get("id") or None))
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
+        if route == "/api/filter-rules/delete":
+            body = self._read_json_body()
+            if body is None or not body.get("id"):
+                self._send_json(400, {"error": "请提供要删除的规则 id"})
+                return
+            try:
+                self._send_json(200, FILTER_STORE.delete_rule(body["id"]))
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
         if route == "/api/versions/delete":
             body = self._read_json_body()
             if body is None or not body.get("version"):
@@ -453,6 +489,17 @@ class DataDictHandler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         route = urlparse(self.path).path
+        rule_prefix = "/api/filter-rules/"
+        if route.startswith(rule_prefix):
+            rid = unquote(route[len(rule_prefix):]).strip()
+            if not rid:
+                self._send_json(400, {"error": "缺少规则 id"})
+                return
+            try:
+                self._send_json(200, FILTER_STORE.delete_rule(rid))
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
         prefix = "/api/versions/"
         if route.startswith(prefix):
             vid = unquote(route[len(prefix):]).strip()

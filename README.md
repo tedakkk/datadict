@@ -15,7 +15,12 @@
 ![字典检索](docs/screenshots/explorer.png)
 
 ### 3. 多维统计
-提供数仓分层、Schema 字段分布、数据类型占比及各 Schema 注释完整率统计，点击柱状条可直接下钻检索。
+提供数仓分层、Schema 字段分布、数据类型占比及各 Schema 注释完整率统计，点击柱状条可直接下钻检索；并内置 **Label 数量统计（可保存筛选规则）** 面板。
+
+- 支持按 Schema / 表名 / 字段名的包含与排除规则实时预览并统计每张表的 `COUNT(DISTINCT lower(col_name))` 及跨表去重总数。
+- 通配符 `%` / `*` 匹配任意字符，`_` 按字面下划线匹配（例如 `%_id` 不会误排 `valid`），大小写不敏感；支持直接粘贴 `'col_a', 'col_b'` 等带引号 SQL 列表。
+- 可选启用反连接排除（`LEFT JOIN ... IS NULL`），排除参考 Schema / 表中已存在的同名字段。
+- 支持一键复制 TSV、导出 CSV，规则持久化保存在本地 `versions/filter_rules.json`（已加入 `.gitignore`，可通过 `DATADICT_RULES_PATH` 环境变量覆盖）。
 
 ![多维统计](docs/screenshots/analytics.png)
 

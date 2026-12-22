@@ -249,6 +249,7 @@
       ExplorerUI.renderExplorer(state, actions);
       switchView("explorer");
     });
+    if (window.LabelStatsUI) LabelStatsUI.render(state, actions);
     if (window.VersionsUI) VersionsUI.renderVersions(state, actions);
   }
 
@@ -335,9 +336,20 @@
   document.getElementById("btn-close-drawer").addEventListener("click", closeDrawer);
   document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
   window.addEventListener("keydown", function (e) {
-    if (e.key === "/" && document.activeElement !== searchInput) { e.preventDefault(); searchInput.focus(); }
+    var active = document.activeElement;
+    var tag = active && active.tagName ? active.tagName.toUpperCase() : "";
+    var isEditing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (active && active.isContentEditable);
+    if (e.key === "/" && !isEditing) { e.preventDefault(); searchInput.focus(); }
     if (e.key === "Escape") closeDrawer();
   });
 
-  fetch("/api/meta").then(function (r) { return r.json(); }).then(hydrate);
+  Promise.all([
+    fetch("/api/meta").then(function (r) { return r.json(); }),
+    fetch("/api/filter-rules")
+      .then(function (r) { return r.ok ? r.json() : { active_rule_id: null, rules: [] }; })
+      .catch(function () { return { active_rule_id: null, rules: [] }; })
+  ]).then(function (results) {
+    if (window.LabelStatsUI) LabelStatsUI.setRulesPayload(results[1]);
+    hydrate(results[0]);
+  });
 })();
