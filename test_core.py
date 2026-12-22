@@ -331,6 +331,120 @@ console.log("NODE_CORE_OK");
     assert "NODE_CORE_OK" in proc.stdout
 
 
+def test_node_scene3d_layout():
+    js_script = r"""
+const assert = require("assert");
+const HiveScene3D = require(process.argv[1]);
+
+function minPairDist(nodes) {
+  let minD = Infinity;
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const d = Math.hypot(
+        nodes[i].tx - nodes[j].tx,
+        nodes[i].ty - nodes[j].ty,
+        nodes[i].tz - nodes[j].tz
+      );
+      if (d < minD) minD = d;
+    }
+  }
+  return minD;
+}
+
+function assertFinite(nodes) {
+  for (const n of nodes) {
+    assert.ok(Number.isFinite(n.tx) && Number.isFinite(n.ty) && Number.isFinite(n.tz));
+  }
+}
+
+function makeScene(nodes, layout, layers) {
+  return {
+    nodes,
+    layout,
+    layers: layers || [],
+    layerColors: {},
+    activeStrata: [],
+    activeClusters: [],
+    sceneRadius: 220,
+    _placeFibonacciSphere: HiveScene3D.prototype._placeFibonacciSphere,
+    _placeConcentricRings: HiveScene3D.prototype._placeConcentricRings
+  };
+}
+
+// 1. 49 tables all in 1 layer (OTHER) -> Fibonacci sphere
+const nodes1 = Array.from({ length: 49 }, (_, i) => ({
+  id: "db.t" + i, schema: "db", table: "t" + i, layer: "OTHER", prefix: "t_*", primary_source: "Unknown"
+}));
+const s1 = makeScene(nodes1, "layer", [{ id: "OTHER", label: "OTHER", color: "#94a3b8" }]);
+HiveScene3D.prototype.computeTargets.call(s1);
+assertFinite(s1.nodes);
+const ys1 = s1.nodes.map(n => n.ty);
+const minD1 = minPairDist(s1.nodes);
+assert.ok(s1.sceneRadius > 260, "sceneRadius=" + s1.sceneRadius);
+assert.ok(Math.max(...ys1) - Math.min(...ys1) > 300, "ySpan=" + (Math.max(...ys1) - Math.min(...ys1)));
+assert.ok(minD1 > 90, "minD1=" + minD1);
+
+// 2. 49 tables across 5 layers (including dense 25-table layer)
+const layerSizes = [
+  ["ADS", 4], ["DWS", 6], ["DWD", 25], ["DIM", 6], ["ODS", 8]
+];
+const nodes2 = [];
+let idx2 = 0;
+for (const [lid, cnt] of layerSizes) {
+  for (let k = 0; k < cnt; k++) {
+    nodes2.push({ id: "db.t" + idx2, schema: "db", table: "t" + idx2, layer: lid, prefix: "t_*", primary_source: "s" + (k % 3) });
+    idx2++;
+  }
+}
+const s2 = makeScene(nodes2, "layer", layerSizes.map(([id]) => ({ id, label: id, color: "#38bdf8" })));
+HiveScene3D.prototype.computeTargets.call(s2);
+assertFinite(s2.nodes);
+const minD2 = minPairDist(s2.nodes);
+assert.strictEqual(s2.activeStrata.length, 5);
+assert.ok(minD2 > 60, "minD2=" + minD2);
+
+// 3. 49 tables in 1 schema -> centered around origin with Fibonacci sphere
+const nodes3 = Array.from({ length: 49 }, (_, i) => ({
+  id: "only_schema.t" + i, schema: "only_schema", table: "t" + i, layer: "OTHER", prefix: "t_*", primary_source: "Unknown"
+}));
+const s3 = makeScene(nodes3, "schema", []);
+HiveScene3D.prototype.computeTargets.call(s3);
+assertFinite(s3.nodes);
+const avgX3 = s3.nodes.reduce((a, n) => a + n.tx, 0) / s3.nodes.length;
+const minD3 = minPairDist(s3.nodes);
+assert.ok(Math.abs(avgX3) < 30, "avgX3=" + avgX3);
+assert.ok(minD3 > 90, "minD3=" + minD3);
+assert.strictEqual(s3.activeClusters.length, 1);
+
+// 4. 49 tables across 5 schemas -> 5 separated clusters
+const nodes4 = Array.from({ length: 49 }, (_, i) => ({
+  id: "s" + (i % 5) + ".t" + i, schema: "s" + (i % 5), table: "t" + i, layer: "OTHER", prefix: "t_*", primary_source: "Unknown"
+}));
+const s4 = makeScene(nodes4, "schema", []);
+HiveScene3D.prototype.computeTargets.call(s4);
+assertFinite(s4.nodes);
+const minD4 = minPairDist(s4.nodes);
+assert.strictEqual(s4.activeClusters.length, 5);
+assert.ok(minD4 > 40, "minD4=" + minD4);
+
+console.log(
+  "SCENE3D_OK minD1=" + minD1.toFixed(1) +
+  " minD2=" + minD2.toFixed(1) +
+  " minD3=" + minD3.toFixed(1) +
+  " minD4=" + minD4.toFixed(1)
+);
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_script, os.path.join(BASE_DIR, "scene3d.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError("Node scene3d check failed:\nSTDOUT: {0}\nSTDERR: {1}".format(proc.stdout, proc.stderr))
+    assert "SCENE3D_OK" in proc.stdout
+
+
 def main():
     test_parser_infer_layer()
     test_parser_normalize_row()
@@ -338,6 +452,7 @@ def main():
     test_version_store()
     test_app_listen_addr_and_http()
     test_node_utils_and_engine_parity()
+    test_node_scene3d_layout()
     print("ALL CORE CHECKS PASSED")
 
 
