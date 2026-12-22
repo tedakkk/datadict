@@ -1,11 +1,5 @@
 (function (global) {
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+  var escapeHtml = global.DataDictUtils.escapeHtml;
 
   var diffSelection = { from: "", to: "" };
   var diffReqSeq = 0;
@@ -187,7 +181,8 @@
         if (v.new_table_count > 0) deltas.push('<span class="badge badge-new">+' + v.new_table_count + ' 表</span>');
         if (v.new_column_count > 0) deltas.push('<span class="badge badge-mod">+' + v.new_column_count + ' 字段</span>');
         if (v.removed_table_count > 0) deltas.push('<span class="badge badge-removed">-' + v.removed_table_count + ' 表</span>');
-        if (!deltas.length) deltas.push('<span class="badge badge-ver">无表级变更</span>');
+        if (v.removed_column_count > 0) deltas.push('<span class="badge badge-removed">-' + v.removed_column_count + ' 字段</span>');
+        if (!deltas.length) deltas.push('<span class="badge badge-ver">无结构变更</span>');
       }
       return (
         '<article class="version-card' + (isActive ? ' active' : '') + '" data-version-id="' + escapeHtml(v.id) + '">' +

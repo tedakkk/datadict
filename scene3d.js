@@ -20,6 +20,7 @@ class HiveScene3D {
     this.dragging = false; this.dragDist = 0; this.lastX = 0; this.lastY = 0;
     this.pinching = false; this.wasPinching = false; this.pinchDist = 0; this._lastTouchTime = 0;
     this.hoverId = null; this.selectedId = null; this.matchedIds = null; this.time = 0;
+    this.isActive = true; this._rafId = null;
     this.layerColors = { ODS: "#38bdf8", DIM: "#a78bfa", DWD: "#2dd4bf", DWS: "#fbbf24", ADS: "#fb7185", OTHER: "#94a3b8" };
     this._bindEvents();
     this._resize();
@@ -51,6 +52,16 @@ class HiveScene3D {
   setEdgeMode(mode) { this.edgeMode = mode || "all"; }
   setHighlightVersion(ver) { this.highlightVersion = ver || ""; }
   setSearchMatches(idSet) { this.matchedIds = idSet && idSet.size ? idSet : null; }
+  setActive(active) {
+    this.isActive = Boolean(active);
+    if (this.isActive && !document.hidden) {
+      this._resize();
+      if (this._rafId === null) this._loop();
+    } else if (!this.isActive && this._rafId !== null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+  }
   resetCamera() { this.targetYaw = 0.55; this.targetPitch = 0.36; this.zoom = 1.0; this.selectedId = null; }
 
   _visibleEdges() {
@@ -150,10 +161,14 @@ class HiveScene3D {
     } else {
       keys.forEach(function (k, gi) {
         var ga = (gi / Math.max(1, keys.length)) * Math.PI * 2, cx = Math.cos(ga) * 195, cz = Math.sin(ga) * 195;
-        groups[k].forEach(function (n, idx, list) {
-          var subA = (idx / Math.max(1, list.length)) * Math.PI * 2, sr = list.length === 1 ? 0 : 52;
+        var list = groups[k];
+        var maxHalfY = 170;
+        var stepY = list.length <= 1 ? 0 : Math.min(38, (2 * maxHalfY) / (list.length - 1));
+        var sr = list.length === 1 ? 0 : Math.min(88, 42 + Math.sqrt(list.length) * 9);
+        list.forEach(function (n, idx) {
+          var subA = (idx / Math.max(1, list.length)) * Math.PI * 2;
           n.tx = cx + Math.cos(subA) * sr; n.tz = cz + Math.sin(subA) * sr;
-          n.ty = (idx - (list.length - 1) / 2) * 44;
+          n.ty = (idx - (list.length - 1) / 2) * stepY;
         });
       });
     }
@@ -395,6 +410,17 @@ class HiveScene3D {
     window.addEventListener("orientationchange", function () {
       setTimeout(function () { self._resize(); }, 100);
     });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        if (self._rafId !== null) {
+          cancelAnimationFrame(self._rafId);
+          self._rafId = null;
+        }
+      } else if (self.isActive && self._rafId === null) {
+        self._resize();
+        self._loop();
+      }
+    });
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(function () { self._resize(); }).observe(this.canvas);
     }
@@ -415,15 +441,22 @@ class HiveScene3D {
       var hit = self._pickNode(e.clientX, e.clientY);
       self.hoverId = hit ? hit.id : null; self.canvas.style.cursor = hit ? "pointer" : "grab";
       if (hit) {
+        var esc = window.DataDictUtils.escapeHtml;
         var detailLine = (self.hasSource && hit.primary_source !== "Unknown")
-          ? ("来源: " + hit.primary_source)
+          ? ("来源: " + esc(hit.primary_source))
           : ("关联表: " + Math.max(0, self._relatedSet(hit.id).size - 1));
         var verLine = hit.added_in
-          ? ("<br/>新增版本: " + hit.added_in + (hit.new_columns_in_version > 0 ? (" · 本版 +" + hit.new_columns_in_version + " 列") : ""))
+          ? ("<br/>新增版本: " + esc(hit.added_in) + (hit.new_columns_in_version > 0 ? (" · 本版 +" + hit.new_columns_in_version + " 列") : ""))
           : "";
-        self.tooltipEl.innerHTML = "<strong>" + hit.schema + "." + hit.table + "</strong><br/>分层: " + hit.layer + " · 字段: " + hit.column_count + "<br/>" + detailLine + verLine;
-        self.tooltipEl.style.left = (e.clientX + 14) + "px"; self.tooltipEl.style.top = (e.clientY + 14) + "px";
+        self.tooltipEl.innerHTML = "<strong>" + esc(hit.schema) + "." + esc(hit.table) + "</strong><br/>分层: " + esc(hit.layer) + " · 字段: " + hit.column_count + "<br/>" + detailLine + verLine;
         self.tooltipEl.classList.remove("hidden");
+        var margin = 12;
+        var tw = self.tooltipEl.offsetWidth || 200;
+        var th = self.tooltipEl.offsetHeight || 80;
+        var left = Math.min(Math.max(margin, e.clientX + 14), Math.max(margin, window.innerWidth - tw - margin));
+        var top = Math.min(Math.max(margin, e.clientY + 14), Math.max(margin, window.innerHeight - th - margin));
+        self.tooltipEl.style.left = left + "px";
+        self.tooltipEl.style.top = top + "px";
       } else self.tooltipEl.classList.add("hidden");
     });
     window.addEventListener("mouseup", function (e) {
@@ -553,5 +586,13 @@ class HiveScene3D {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  _loop() { var self = this; this._drawFrame(); requestAnimationFrame(function () { self._loop(); }); }
+  _loop() {
+    if (!this.isActive || (typeof document !== "undefined" && document.hidden)) {
+      this._rafId = null;
+      return;
+    }
+    var self = this;
+    this._drawFrame();
+    this._rafId = requestAnimationFrame(function () { self._loop(); });
+  }
 }

@@ -1,4 +1,8 @@
 (function () {
+  var Utils = window.DataDictUtils;
+  var escapeHtml = Utils.escapeHtml;
+  var fetchJson = Utils.fetchJson;
+
   var FILTER_EL_IDS = {
     layer: "filter-layer",
     schema: "filter-schema",
@@ -32,51 +36,52 @@
     document.querySelectorAll(".view-panel").forEach(function (p) {
       p.classList.toggle("active", p.id === "view-" + viewName);
     });
-    if (viewName === "3d") scene._resize();
+    scene.setActive(viewName === "3d");
   }
 
   function openDrawer(tableId) {
     state.drawerTableId = tableId;
+    document.getElementById("table-drawer").setAttribute("aria-hidden", "false");
     ExplorerUI.renderDrawer(tableId, state, actions);
   }
 
   function closeDrawer() {
     state.drawerTableId = null;
-    document.getElementById("table-drawer").classList.remove("open");
+    var drawer = document.getElementById("table-drawer");
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
     document.getElementById("drawer-backdrop").classList.add("hidden");
   }
 
   function selectVersion(ver, onDone) {
-    fetch("/api/versions/select", {
+    fetchJson("/api/versions/select", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ version: ver === "__sample__" ? null : ver })
-    })
-      .then(function (r) { return r.json(); })
-      .then(function (res) {
-        if (res.error) alert(res.error);
-        else {
-          closeDrawer();
-          hydrate(res);
-          if (typeof onDone === "function") onDone();
-        }
-      });
+    }).then(function (res) {
+      if (!res.ok) {
+        alert(res.error);
+      } else {
+        closeDrawer();
+        hydrate(res.data);
+        if (typeof onDone === "function") onDone();
+      }
+    });
   }
 
   function deleteVersion(ver) {
-    fetch("/api/versions/delete", {
+    fetchJson("/api/versions/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ version: ver })
-    })
-      .then(function (r) { return r.json(); })
-      .then(function (res) {
-        if (res.error) alert(res.error);
-        else {
-          closeDrawer();
-          hydrate(res);
-        }
-      });
+    }).then(function (res) {
+      if (!res.ok) {
+        alert(res.error);
+      } else {
+        closeDrawer();
+        hydrate(res.data);
+      }
+    });
   }
 
   var actions = {
@@ -143,7 +148,7 @@
     if (versions.length > 0) {
       var verOpts = versions.slice().reverse().map(function (v) {
         var sel = v.id === data.version ? " selected" : "";
-        return '<option value="' + v.id.replace(/"/g, "&quot;") + '"' + sel + ">" + v.label + " (" + v.table_count + " 表)</option>";
+        return '<option value="' + escapeHtml(v.id) + '"' + sel + ">" + escapeHtml(v.label) + " (" + v.table_count + " 表)</option>";
       }).join("");
       verOpts += '<option value="__sample__"' + (!data.version ? " selected" : "") + ">内置示例 (sample_data.csv)</option>";
       verSelect.innerHTML = verOpts;
@@ -165,7 +170,7 @@
     document.getElementById("atlas-summary").innerHTML = summaryParts.join("");
 
     document.getElementById("atlas-legend").innerHTML = (data.layers || []).map(function (l) {
-      return '<span class="legend-item"><i class="legend-dot" style="background:' + l.color + '"></i>' + l.label + "</span>";
+      return '<span class="legend-item"><i class="legend-dot" style="background:' + escapeHtml(l.color) + '"></i>' + escapeHtml(l.label) + "</span>";
     }).join("");
 
     var uniq = function (fn) {
@@ -198,7 +203,7 @@
       hudVerSel.innerHTML =
         '<option value="">高亮新增版本: 关</option>' +
         addedInVersions.slice().reverse().map(function (v) {
-          return '<option value="' + v.replace(/"/g, "&quot;") + '"' + (v === state.highlightVersion ? " selected" : "") + ">高亮 " + v + " 新增</option>";
+          return '<option value="' + escapeHtml(v) + '"' + (v === state.highlightVersion ? " selected" : "") + ">高亮 " + escapeHtml(v) + " 新增</option>";
         }).join("");
       hudVerSel.classList.remove("hidden");
     } else {
@@ -209,6 +214,9 @@
     if (hasSource) {
       thirdBtn.setAttribute("data-layout", "source");
       thirdBtn.textContent = "按数据源分组";
+      if (scene.layout === "prefix") {
+        scene.layout = "source";
+      }
     } else {
       thirdBtn.setAttribute("data-layout", "prefix");
       thirdBtn.textContent = "按表前缀分组";
@@ -302,7 +310,8 @@
   });
 
   var searchInput = document.getElementById("global-search");
-  searchInput.addEventListener("input", function (e) { state.query = e.target.value; updateSearch(); });
+  var debouncedSearch = Utils.debounce(updateSearch, 150);
+  searchInput.addEventListener("input", function (e) { state.query = e.target.value; debouncedSearch(); });
   document.getElementById("search-clear").addEventListener("click", function () {
     searchInput.value = ""; state.query = ""; updateSearch();
   });
@@ -325,13 +334,13 @@
   document.getElementById("csv-upload").addEventListener("change", function (e) {
     var file = e.target.files[0];
     if (!file) return;
-    fetch("/api/upload", { method: "POST", headers: { "X-Filename": encodeURIComponent(file.name) }, body: file })
-      .then(function (r) { return r.json(); })
-      .then(function (res) { if (res.error) alert(res.error); else hydrate(res); });
+    fetchJson("/api/upload", { method: "POST", headers: { "X-Filename": encodeURIComponent(file.name) }, body: file })
+      .then(function (res) { if (!res.ok) alert(res.error); else hydrate(res.data); });
     e.target.value = "";
   });
   document.getElementById("btn-reset").addEventListener("click", function () {
-    fetch("/api/reset", { method: "POST" }).then(function (r) { return r.json(); }).then(hydrate);
+    fetchJson("/api/reset", { method: "POST" })
+      .then(function (res) { if (!res.ok) alert(res.error); else hydrate(res.data); });
   });
   document.getElementById("btn-close-drawer").addEventListener("click", closeDrawer);
   document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
@@ -344,12 +353,18 @@
   });
 
   Promise.all([
-    fetch("/api/meta").then(function (r) { return r.json(); }),
-    fetch("/api/filter-rules")
-      .then(function (r) { return r.ok ? r.json() : { active_rule_id: null, rules: [] }; })
-      .catch(function () { return { active_rule_id: null, rules: [] }; })
+    fetchJson("/api/meta"),
+    fetchJson("/api/filter-rules")
   ]).then(function (results) {
-    if (window.LabelStatsUI) LabelStatsUI.setRulesPayload(results[1]);
-    hydrate(results[0]);
+    var rulesRes = results[1];
+    if (window.LabelStatsUI) {
+      LabelStatsUI.setRulesPayload(rulesRes.ok ? rulesRes.data : { active_rule_id: null, rules: [] });
+    }
+    var metaRes = results[0];
+    if (!metaRes.ok) {
+      alert("加载数据字典失败：" + metaRes.error);
+      return;
+    }
+    hydrate(metaRes.data);
   });
 })();

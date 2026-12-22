@@ -5,14 +5,12 @@ import os
 import re
 import threading
 
-DATE_SEP_RE = re.compile(r"(?<!\d)(\d{4})[-_./](\d{1,2})[-_./](\d{1,2})(?!\d)")
+from store_utils import atomic_write_text, utc_now_iso
+
+DATE_SEP_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_./](\d{1,2})[-_./](\d{1,2})(?!\d)")
 DATE_COMPACT_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)")
 SEMVER_RE = re.compile(r"(?<![a-z0-9])(v\d+(?:\.\d+)*)(?![a-z0-9])", re.IGNORECASE)
 SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-
-
-def _utc_now_iso():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _valid_date(year, month, day):
@@ -48,7 +46,7 @@ def extract_version_info(filename, explicit_version=None):
             parts = vid[1:].split(".")
             padded = ".".join("{0:04d}".format(int(p)) for p in parts)
             return {"id": vid.lower(), "label": vid.lower(), "sort_key": "2:" + padded}
-        return {"id": vid, "label": vid, "sort_key": "3:" + _utc_now_iso()}
+        return {"id": vid, "label": vid, "sort_key": "3:" + utc_now_iso()}
 
     base = os.path.basename(filename or "")
     stem = os.path.splitext(base)[0].strip()
@@ -79,17 +77,7 @@ def extract_version_info(filename, explicit_version=None):
         return {"id": vid, "label": vid, "sort_key": "1:" + vid}
 
     clean = SAFE_ID_RE.sub("_", stem).strip("._") or "version"
-    return {"id": clean, "label": clean, "sort_key": "3:" + _utc_now_iso()}
-
-
-def _atomic_write_text(path, text):
-    parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        os.makedirs(parent)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-    os.replace(tmp_path, path)
+    return {"id": clean, "label": clean, "sort_key": "3:" + utc_now_iso()}
 
 
 class VersionStore(object):
@@ -123,7 +111,7 @@ class VersionStore(object):
 
     def _write_manifest_unlocked(self, manifest):
         manifest["versions"] = self._sort_entries(manifest["versions"])
-        _atomic_write_text(self.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
+        atomic_write_text(self.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
 
     @staticmethod
     def _sort_entries(entries):
@@ -169,8 +157,16 @@ class VersionStore(object):
         with self._lock:
             if not os.path.isdir(self.versions_dir):
                 os.makedirs(self.versions_dir)
-            csv_path = self._safe_csv_path(disk_name)
             manifest = self._read_manifest_unlocked()
+            existing_entry = None
+            for existing in manifest["versions"]:
+                if existing["id"] == vid:
+                    existing_entry = existing
+                    break
+
+            if existing_entry and existing_entry.get("file"):
+                disk_name = existing_entry["file"]
+            csv_path = self._safe_csv_path(disk_name)
 
             # Guard against distinct version IDs sanitizing to the same filename.
             for existing in manifest["versions"]:
@@ -184,18 +180,26 @@ class VersionStore(object):
                     csv_path = self._safe_csv_path(disk_name)
                     break
 
-            _atomic_write_text(csv_path, csv_text)
+            atomic_write_text(csv_path, csv_text)
             for k in list(self._cache.keys()):
                 if k[0] == vid:
                     del self._cache[k]
 
-            now_iso = _utc_now_iso()
+            sort_key = info["sort_key"]
+            if (
+                existing_entry
+                and sort_key.startswith("3:")
+                and str(existing_entry.get("sort_key", "")).startswith("3:")
+            ):
+                sort_key = existing_entry["sort_key"]
+
+            now_iso = utc_now_iso()
             entry = {
                 "id": vid,
                 "label": info["label"],
                 "filename": os.path.basename(filename or disk_name),
                 "file": disk_name,
-                "sort_key": info["sort_key"],
+                "sort_key": sort_key,
                 "uploaded_at": now_iso,
                 "table_count": parsed["stats"]["table_count"],
                 "column_count": parsed["stats"]["column_count"],
@@ -300,7 +304,7 @@ class VersionStore(object):
                 "filename": entry.get("filename", entry.get("file", "")),
                 "uploaded_at": entry.get("uploaded_at", ""),
                 "table_count": len(curr_tids),
-                "column_count": len(parsed["columns"]),
+                "column_count": len(curr_cks),
                 "is_baseline": idx == 0,
                 "new_table_count": new_tbl_cnt,
                 "removed_table_count": rem_tbl_cnt,
@@ -376,8 +380,8 @@ class VersionStore(object):
                     "column_comment": c["column_comment"],
                 })
 
-        total_added_cols = len(added_cols_existing) + sum(t["column_count"] for t in added_tables)
-        total_removed_cols = len(removed_cols_existing) + sum(t["column_count"] for t in removed_tables)
+        total_added_cols = len(added_cols_existing) + sum(len(to_cols_map.get(tid, {})) for tid in added_tids)
+        total_removed_cols = len(removed_cols_existing) + sum(len(from_cols_map.get(tid, {})) for tid in removed_tids)
         return {
             "from_version": from_entry["id"],
             "to_version": to_entry["id"],

@@ -1,6 +1,6 @@
 # Hive Atlas · Hive 数仓数据字典可视化工具
 
-基于 **Python 3.6+ 标准库** 构建的零依赖 Hive 数据字典 Web 应用。支持从 CSV 快速解析库表结构、自动推断数仓分层与表级血缘关系，并提供 **3D 拓扑星图**、**字典检索** 与 **多维统计** 三个交互视角。
+基于 **Python 3.6+ 标准库** 构建的零依赖 Hive 数据字典 Web 应用。支持从 CSV 快速解析库表结构、自动推断数仓分层与表级血缘关系，并提供 **3D 拓扑星图**、**字典检索**、**多维统计** 与 **版本变更** 四个交互视角。
 
 ## 界面预览
 
@@ -62,8 +62,18 @@
 python3 app.py
 ```
 
-默认监听 `http://localhost:8080`，可通过环境变量指定端口：
+默认监听 `http://127.0.0.1:8080`，可通过环境变量调整监听地址、端口与上传上限：
 
 ```bash
 PORT=9000 python3 app.py
+# 局域网访问
+HOST=0.0.0.0 PORT=9000 python3 app.py
+# 调整 CSV 上传大小上限（单位 MB，默认 50）
+DATADICT_MAX_UPLOAD_MB=100 python3 app.py
 ```
+
+### 在 Cloudera CML / CDSW 中作为 Application 部署
+
+- 自动读取 `CDSW_APP_PORT`（优先级高于 `PORT` 和 `CDSW_READONLY_PORT`），无需硬编码端口。
+- 默认绑定 `127.0.0.1`，跳过容器内可能阻塞的反向 DNS 查询（`getfqdn`），并在启动时立即刷新 stdout 日志。
+- 内置 `/healthz` 健康检查端点（同时支持 `GET` / `HEAD` 返回 `200 OK`），默认根路径 `/` 和 `/?...` 同样返回 `200 OK`。

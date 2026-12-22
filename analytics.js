@@ -1,4 +1,6 @@
 (function (global) {
+  var escapeHtml = global.DataDictUtils.escapeHtml;
+
   function countBy(items, keyFn) {
     var map = {};
     items.forEach(function (item) {
@@ -12,19 +14,21 @@
 
   function buildBarPanel(title, hint, rows, filterKey, colorFn, onDrill, drillMode) {
     var maxVal = Math.max.apply(null, rows.map(function (r) { return r.value; }).concat([1]));
+    var fullHint = rows.length > 10 ? (hint + " · 仅展示前 10 / 共 " + rows.length + " 项") : hint;
     var card = document.createElement("div");
     card.className = "chart-card";
     card.innerHTML =
-      '<div class="chart-title"><span>' + title + '</span><span style="font-size:12px;color:var(--muted);font-weight:400">' + hint + "</span></div>" +
+      '<div class="chart-title"><span>' + escapeHtml(title) + '</span><span style="font-size:12px;color:var(--muted);font-weight:400">' + escapeHtml(fullHint) + "</span></div>" +
       rows.slice(0, 10).map(function (r) {
         var pct = Math.round((r.value / (r.max || maxVal)) * 100);
         var color = colorFn ? colorFn(r.label) : "var(--accent)";
         var valText = r.display || (r.value + "");
+        var safeLabel = escapeHtml(r.label);
         return (
-          '<div class="bar-row" data-key="' + filterKey + '" data-val="' + r.label.replace(/"/g, "&quot;") + '">' +
-            '<span class="bar-label" title="' + r.label.replace(/"/g, "&quot;") + '">' + r.label + "</span>" +
+          '<div class="bar-row" data-key="' + escapeHtml(filterKey) + '" data-val="' + safeLabel + '">' +
+            '<span class="bar-label" title="' + safeLabel + '">' + safeLabel + "</span>" +
             '<div class="bar-track"><div class="bar-fill" style="width:' + pct + "%;background:" + color + '"></div></div>' +
-            '<span class="bar-val">' + valText + "</span>" +
+            '<span class="bar-val">' + escapeHtml(valText) + "</span>" +
           "</div>"
         );
       }).join("");
@@ -57,7 +61,7 @@
       edgeKpi,
       { label: "字段注释完整率", value: s.comment_coverage + "%" }
     ].map(function (k) {
-      return '<div class="kpi-card"><div class="kpi-label">' + k.label + '</div><div class="kpi-value">' + k.value + "</div></div>";
+      return '<div class="kpi-card"><div class="kpi-label">' + escapeHtml(k.label) + '</div><div class="kpi-value">' + escapeHtml(k.value) + "</div></div>";
     }).join("");
 
     var grid = document.getElementById("charts-grid");
@@ -96,7 +100,7 @@
       var item = schemaCovMap[sc];
       var pct = item ? (item.ok * 100) / item.total : 100;
       return pct < 90 ? "var(--ads)" : "var(--dwd)";
-    }, onDrill));
+    }, onDrill, "tables"));
 
     if ((s.added_in_versions || []).length > 1) {
       var byAddedIn = countBy(data.columns, function (c) { return c.added_in; });

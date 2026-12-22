@@ -1,26 +1,13 @@
 # -*- coding: utf-8 -*-
-import datetime
 import json
 import os
 import re
 import threading
 import uuid
 
+from store_utils import atomic_write_text, utc_now_iso
+
 SPLIT_RE = re.compile(r"[\r\n,，;；]+")
-
-
-def _utc_now_iso():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _atomic_write_text(path, text):
-    parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        os.makedirs(parent)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-    os.replace(tmp_path, path)
 
 
 def normalize_pattern_list(raw):
@@ -70,7 +57,7 @@ class FilterRuleStore(object):
         return {"active_rule_id": active, "rules": rules}
 
     def _write_unlocked(self, data):
-        _atomic_write_text(self.rules_path, json.dumps(data, ensure_ascii=False, indent=2))
+        atomic_write_text(self.rules_path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def list_rules(self):
         with self._lock:
@@ -84,7 +71,7 @@ class FilterRuleStore(object):
             raise ValueError("请输入规则名称")
         description = str(payload.get("description") or "").strip()[:500]
         req_id = str(payload.get("id") or "").strip() or None
-        now_iso = _utc_now_iso()
+        now_iso = utc_now_iso()
 
         fields = {
             "name": name,

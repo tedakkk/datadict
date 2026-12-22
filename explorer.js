@@ -1,42 +1,14 @@
 (function (global) {
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+  var Utils = global.DataDictUtils;
+  var escapeHtml = Utils.escapeHtml;
+  var highlightText = Utils.highlightText;
+  var buildLayerColorMap = Utils.buildLayerColorMap;
+  var layerBadgeStyle = Utils.layerBadgeStyle;
 
-  function highlightText(text, query) {
-    var safe = escapeHtml(text);
-    if (!query) return safe;
-    var escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return safe.replace(new RegExp("(" + escaped + ")", "gi"), "<mark>$1</mark>");
-  }
-
-  function hexToRgba(hex, alpha) {
-    var clean = String(hex || "").replace("#", "");
-    if (clean.length === 3) {
-      clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
-    }
-    if (clean.length !== 6) return "rgba(148,163,184," + alpha + ")";
-    var r = parseInt(clean.slice(0, 2), 16);
-    var g = parseInt(clean.slice(2, 4), 16);
-    var b = parseInt(clean.slice(4, 6), 16);
-    if (isNaN(r) || isNaN(g) || isNaN(b)) return "rgba(148,163,184," + alpha + ")";
-    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
-  }
-
-  function buildLayerColorMap(layers) {
-    var map = {};
-    (layers || []).forEach(function (l) { map[l.id] = l.color; });
-    return map;
-  }
-
-  function layerBadgeStyle(layerId, layerColorMap) {
-    var hex = layerColorMap[layerId] || "#94a3b8";
-    return "color:" + hex + ";background:" + hexToRgba(hex, 0.14) + ";border-color:" + hexToRgba(hex, 0.34) + ";";
-  }
+  var COL_PAGE_SIZE = 200;
+  var TABLE_PAGE_SIZE = 100;
+  var lastSig = "";
+  var displayLimit = TABLE_PAGE_SIZE;
 
   function renderSelectOptions(selectEl, label, values, currentVal) {
     var html = '<option value="">全部' + label + "</option>";
@@ -79,13 +51,44 @@
     var hasLogic = state.data.stats.has_logic !== false;
     var hasVersion = Boolean(state.data.version);
     var layerColorMap = buildLayerColorMap(state.data.layers);
+    var pageSize = state.explorerMode === "tables" ? TABLE_PAGE_SIZE : COL_PAGE_SIZE;
+    var sig = [
+      state.data.filename || "",
+      state.data.version || "",
+      state.explorerMode,
+      q,
+      f.layer || "",
+      f.schema || "",
+      f.type || "",
+      f.source || "",
+      f.addedIn || ""
+    ].join("\0");
+    if (sig !== lastSig) {
+      lastSig = sig;
+      displayLimit = pageSize;
+    }
+
+    var totalItems = state.explorerMode === "tables" ? filteredTables.length : filteredCols.length;
+    var shownTables = state.explorerMode === "tables" ? filteredTables.slice(0, displayLimit) : filteredTables;
+    var shownCols = state.explorerMode === "tables" ? filteredCols : filteredCols.slice(0, displayLimit);
+    var moreBar = "";
+    if (totalItems > displayLimit) {
+      var remain = totalItems - displayLimit;
+      var unit = state.explorerMode === "tables" ? "张表" : "个字段";
+      moreBar =
+        '<div class="load-more-bar">' +
+          '<span style="font-size:12px;color:var(--muted)">已显示 ' + displayLimit + ' / ' + totalItems + ' ' + unit + '</span>' +
+          '<button type="button" id="btn-explorer-more" class="action-btn ghost">加载更多 (' + Math.min(pageSize, remain) + ')</button>' +
+          '<button type="button" id="btn-explorer-all" class="action-btn ghost">显示全部</button>' +
+        '</div>';
+    }
 
     if (state.explorerMode === "tables") {
       var colsByTable = {};
       filteredCols.forEach(function (c) {
         (colsByTable[c.table_id] = colsByTable[c.table_id] || []).push(c.columns);
       });
-      container.innerHTML = '<div class="cards-grid">' + filteredTables.map(function (t) {
+      container.innerHTML = '<div class="cards-grid">' + shownTables.map(function (t) {
         var preview = (colsByTable[t.id] || []).slice(0, 8).join(", ");
         var verBadges = "";
         if (t.added_in) {
@@ -114,7 +117,7 @@
             '</div>' +
           "</article>"
         );
-      }).join("") + "</div>";
+      }).join("") + "</div>" + moreBar;
     } else {
       container.innerHTML =
         '<div class="table-wrap"><table class="data-table"><thead><tr>' +
@@ -123,7 +126,7 @@
         (hasSource ? "<th>来源</th>" : "") +
         (hasLogic ? "<th>加工逻辑</th>" : "") +
         "</tr></thead><tbody>" +
-        filteredCols.map(function (c) {
+        shownCols.map(function (c) {
           var verCell = hasVersion
             ? ('<td><span class="badge ' + (c.is_new_in_version ? 'badge-new' : 'badge-ver') + '">' + escapeHtml(c.added_in || "—") + '</span></td>')
             : "";
@@ -140,7 +143,22 @@
             "</tr>"
           );
         }).join("") +
-        "</tbody></table></div>";
+        "</tbody></table></div>" + moreBar;
+    }
+
+    var moreBtn = document.getElementById("btn-explorer-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", function () {
+        displayLimit += pageSize;
+        renderExplorer(state, actions);
+      });
+    }
+    var allBtn = document.getElementById("btn-explorer-all");
+    if (allBtn) {
+      allBtn.addEventListener("click", function () {
+        displayLimit = totalItems;
+        renderExplorer(state, actions);
+      });
     }
 
     container.querySelectorAll("[data-focus-id]").forEach(function (btn) {

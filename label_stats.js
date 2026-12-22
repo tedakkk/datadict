@@ -1,313 +1,15 @@
 (function (global) {
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function hexToRgba(hex, alpha) {
-    var clean = String(hex || "").replace("#", "");
-    if (clean.length === 3) {
-      clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
-    }
-    if (clean.length !== 6) return "rgba(148,163,184," + alpha + ")";
-    var r = parseInt(clean.slice(0, 2), 16);
-    var g = parseInt(clean.slice(2, 4), 16);
-    var b = parseInt(clean.slice(4, 6), 16);
-    if (isNaN(r) || isNaN(g) || isNaN(b)) return "rgba(148,163,184," + alpha + ")";
-    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
-  }
-
-  function parsePatterns(input) {
-    var rawItems;
-    if (Array.isArray(input)) {
-      rawItems = input;
-    } else if (input === null || input === undefined) {
-      rawItems = [];
-    } else {
-      rawItems = String(input).split(/[\r\n,，;；]+/);
-    }
-    var result = [];
-    var seen = {};
-    for (var i = 0; i < rawItems.length; i++) {
-      var token = String(rawItems[i] || "").trim();
-      if (token.length >= 2 && token.charAt(0) === token.charAt(token.length - 1) && (token.charAt(0) === "'" || token.charAt(0) === '"')) {
-        token = token.slice(1, -1).trim();
-      }
-      if (!token) continue;
-      var key = token.toLowerCase();
-      if (seen[key]) continue;
-      seen[key] = true;
-      result.push(token);
-    }
-    return result;
-  }
-
-  function compilePattern(raw) {
-    var escaped = String(raw).replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-    var body = escaped.replace(/[%*]+/g, ".*");
-    return {
-      raw: String(raw),
-      hasDot: String(raw).indexOf(".") !== -1,
-      regex: new RegExp("^" + body + "$", "i")
-    };
-  }
-
-  function compileList(input) {
-    return parsePatterns(input).map(compilePattern);
-  }
-
-  function matchesList(value, compiledList) {
-    var s = String(value || "");
-    for (var i = 0; i < compiledList.length; i++) {
-      if (compiledList[i].regex.test(s)) return true;
-    }
-    return false;
-  }
-
-  function matchesTablePattern(schema, table, compiledList) {
-    var full = String(schema || "") + "." + String(table || "");
-    var tbl = String(table || "");
-    for (var i = 0; i < compiledList.length; i++) {
-      var p = compiledList[i];
-      if (p.hasDot ? p.regex.test(full) : p.regex.test(tbl)) return true;
-    }
-    return false;
-  }
-
-  function matchesAntiJoin(schema, table, compiledList) {
-    var sc = String(schema || "");
-    var tbl = String(table || "");
-    var full = sc + "." + tbl;
-    for (var i = 0; i < compiledList.length; i++) {
-      var p = compiledList[i];
-      if (p.hasDot ? p.regex.test(full) : (p.regex.test(sc) || p.regex.test(tbl))) return true;
-    }
-    return false;
-  }
-
-  function ciCompare(a, b) {
-    var al = String(a || "").toLowerCase();
-    var bl = String(b || "").toLowerCase();
-    if (al < bl) return -1;
-    if (al > bl) return 1;
-    return 0;
-  }
-
-  function evaluateLabelRule(data, rule) {
-    var columns = (data && Array.isArray(data.columns)) ? data.columns : [];
-    var tables = (data && Array.isArray(data.tables)) ? data.tables : [];
-    var r = rule || {};
-
-    var tableLayerMap = {};
-    for (var t = 0; t < tables.length; t++) {
-      tableLayerMap[tables[t].id] = tables[t].layer || "OTHER";
-    }
-
-    var schemaInc = compileList(r.schema_include);
-    var schemaExc = compileList(r.schema_exclude);
-    var tableInc = compileList(r.table_include);
-    var tableExc = compileList(r.table_exclude);
-    var colInc = compileList(r.col_include);
-    var colExc = compileList(r.col_exclude);
-    var antiJoinEnabled = Boolean(r.anti_join_enabled);
-    var antiJoinCompiled = antiJoinEnabled ? compileList(r.anti_join_patterns) : [];
-
-    var antiJoinCols = {};
-    var antiJoinRefColCount = 0;
-    if (antiJoinEnabled && antiJoinCompiled.length > 0) {
-      for (var i = 0; i < columns.length; i++) {
-        var refCol = columns[i];
-        var refName = String(refCol.columns || "").trim();
-        if (!refName) continue;
-        if (matchesAntiJoin(refCol.schema, refCol.table, antiJoinCompiled)) {
-          var rk = refName.toLowerCase();
-          if (!antiJoinCols[rk]) {
-            antiJoinCols[rk] = true;
-            antiJoinRefColCount += 1;
-          }
-        }
-      }
-    }
-
-    var buckets = {};
-    var globalDistinct = {};
-    for (var j = 0; j < columns.length; j++) {
-      var c = columns[j];
-      var schema = String(c.schema || "");
-      var table = String(c.table || "");
-      var colName = String(c.columns || "").trim();
-      if (!schema || !table || !colName) continue;
-
-      if (schemaInc.length > 0 && !matchesList(schema, schemaInc)) continue;
-      if (schemaExc.length > 0 && matchesList(schema, schemaExc)) continue;
-      if (tableInc.length > 0 && !matchesTablePattern(schema, table, tableInc)) continue;
-      if (tableExc.length > 0 && matchesTablePattern(schema, table, tableExc)) continue;
-
-      var tid = c.table_id || (schema + "." + table);
-      var bucket = buckets[tid];
-      if (!bucket) {
-        bucket = {
-          table_id: tid,
-          schema: schema,
-          table: table,
-          layer: c.layer || tableLayerMap[tid] || "OTHER",
-          seenCols: {},
-          matchedMap: {},
-          excludedMap: {},
-          antiJoinExcluded: 0
-        };
-        buckets[tid] = bucket;
-      }
-
-      var colKey = colName.toLowerCase();
-      if (bucket.seenCols[colKey]) continue;
-      bucket.seenCols[colKey] = colName;
-
-      var reason = "";
-      if (colInc.length > 0 && !matchesList(colName, colInc)) {
-        reason = "col_include";
-      } else if (colExc.length > 0 && matchesList(colName, colExc)) {
-        reason = "col_exclude";
-      } else if (antiJoinCols[colKey]) {
-        reason = "anti_join";
-      }
-
-      if (reason) {
-        bucket.excludedMap[colKey] = { name: colName, reason: reason };
-        if (reason === "anti_join") bucket.antiJoinExcluded += 1;
-      } else {
-        bucket.matchedMap[colKey] = colName;
-        globalDistinct[colKey] = true;
-      }
-    }
-
-    var bucketIds = Object.keys(buckets);
-    var rows = [];
-    var zeroLabelTableCount = 0;
-    var totalLabelSum = 0;
-    var totalColumnsSum = 0;
-    var excludedColumnsSum = 0;
-    var antiJoinExcludedSum = 0;
-
-    for (var k = 0; k < bucketIds.length; k++) {
-      var b = buckets[bucketIds[k]];
-      var totalCols = Object.keys(b.seenCols).length;
-      var matchedCols = Object.keys(b.matchedMap).map(function (mk) { return b.matchedMap[mk]; }).sort(ciCompare);
-      var excludedCols = Object.keys(b.excludedMap).map(function (ek) { return b.excludedMap[ek]; }).sort(function (a, c2) {
-        return ciCompare(a.name, c2.name);
-      });
-
-      totalColumnsSum += totalCols;
-      excludedColumnsSum += excludedCols.length;
-      antiJoinExcludedSum += b.antiJoinExcluded;
-
-      if (matchedCols.length === 0) {
-        zeroLabelTableCount += 1;
-        continue;
-      }
-
-      totalLabelSum += matchedCols.length;
-      rows.push({
-        table_id: b.table_id,
-        schema: b.schema,
-        table: b.table,
-        layer: b.layer,
-        label_count: matchedCols.length,
-        total_columns: totalCols,
-        excluded_columns: excludedCols.length,
-        anti_join_excluded: b.antiJoinExcluded,
-        matched_cols: matchedCols,
-        excluded_cols: excludedCols
-      });
-    }
-
-    rows = sortResultRows(rows, "table_asc");
-
-    return {
-      rows: rows,
-      summary: {
-        matched_table_count: rows.length,
-        total_table_count: bucketIds.length,
-        zero_label_table_count: zeroLabelTableCount,
-        total_label_sum: totalLabelSum,
-        distinct_label_count: Object.keys(globalDistinct).length,
-        total_columns_sum: totalColumnsSum,
-        excluded_columns_sum: excludedColumnsSum,
-        anti_join_excluded_sum: antiJoinExcludedSum,
-        anti_join_ref_col_count: antiJoinRefColCount
-      }
-    };
-  }
-
-  function sortResultRows(rows, sortBy) {
-    var list = (rows || []).slice();
-    list.sort(function (a, b) {
-      if (sortBy === "count_desc") {
-        if (b.label_count !== a.label_count) return b.label_count - a.label_count;
-      }
-      var tblCmp = ciCompare(a.table, b.table);
-      if (tblCmp !== 0) return tblCmp;
-      return ciCompare(a.schema, b.schema);
-    });
-    return list;
-  }
-
-  function sanitizeTsvCell(val) {
-    return String(val === null || val === undefined ? "" : val).replace(/[\t\r\n]+/g, " ");
-  }
-
-  function exportRowsToTsv(rows, summary) {
-    var s = summary || {};
-    var lines = ["schema\ttable_name\tlabel_count\ttotal_columns\texcluded_columns"];
-    (rows || []).forEach(function (r) {
-      lines.push([
-        sanitizeTsvCell(r.schema),
-        sanitizeTsvCell(r.table),
-        r.label_count,
-        r.total_columns,
-        r.excluded_columns
-      ].join("\t"));
-    });
-    lines.push([
-      "TOTAL",
-      (s.matched_table_count !== undefined ? s.matched_table_count : (rows || []).length) + " tables (" + (s.distinct_label_count || 0) + " distinct)",
-      s.total_label_sum || 0,
-      s.total_columns_sum || 0,
-      s.excluded_columns_sum || 0
-    ].join("\t"));
-    return lines.join("\n");
-  }
-
-  function quoteCsvCell(val) {
-    var s = String(val === null || val === undefined ? "" : val);
-    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
-    return s;
-  }
-
-  function exportRowsToCsv(rows, summary) {
-    var s = summary || {};
-    var lines = ["schema,table_name,label_count,total_columns,excluded_columns"];
-    (rows || []).forEach(function (r) {
-      lines.push([
-        quoteCsvCell(r.schema),
-        quoteCsvCell(r.table),
-        r.label_count,
-        r.total_columns,
-        r.excluded_columns
-      ].join(","));
-    });
-    lines.push([
-      "TOTAL",
-      quoteCsvCell((s.matched_table_count !== undefined ? s.matched_table_count : (rows || []).length) + " tables (" + (s.distinct_label_count || 0) + " distinct)"),
-      s.total_label_sum || 0,
-      s.total_columns_sum || 0,
-      s.excluded_columns_sum || 0
-    ].join(","));
-    return "\ufeff" + lines.join("\r\n");
-  }
+  var Utils = global.DataDictUtils || (typeof require === "function" ? require("./utils.js") : null);
+  var Engine = global.LabelStatsEngine || (typeof require === "function" ? require("./label_engine.js") : null);
+  var escapeHtml = Utils.escapeHtml;
+  var parsePatterns = Engine.parsePatterns;
+  var compilePattern = Engine.compilePattern;
+  var matchesTablePattern = Engine.matchesTablePattern;
+  var matchesAntiJoin = Engine.matchesAntiJoin;
+  var evaluateLabelRule = Engine.evaluateLabelRule;
+  var sortResultRows = Engine.sortResultRows;
+  var exportRowsToTsv = Engine.exportRowsToTsv;
+  var exportRowsToCsv = Engine.exportRowsToCsv;
 
   function emptyRuleDraft() {
     return {
@@ -358,6 +60,7 @@
     lastState: null,
     lastActions: null,
     lastEval: null,
+    selectReqSeq: 0,
     shellMounted: false
   };
 
@@ -470,8 +173,15 @@
     }
   }
 
+  function confirmDiscardDirty() {
+    if (!uiState.dirty) return true;
+    return window.confirm("当前规则有未保存的修改，确定放弃并切换吗？");
+  }
+
   function applyRuleSelection(ruleId) {
+    if (ruleId !== uiState.editingRuleId && !confirmDiscardDirty()) return;
     var selected = findRuleById(ruleId);
+    var seq = ++uiState.selectReqSeq;
     uiState.activeRuleId = selected ? selected.id : null;
     uiState.editingRuleId = selected ? selected.id : null;
     uiState.draft = cloneRule(selected);
@@ -484,15 +194,21 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: uiState.activeRuleId })
     })
-      .then(function (r) { return r.json(); })
+      .then(parseRuleResponse)
       .then(function (res) {
+        if (seq !== uiState.selectReqSeq) return;
         if (res && !res.error && Array.isArray(res.rules)) {
           uiState.rules = res.rules;
           uiState.activeRuleId = res.active_rule_id || null;
           renderRuleBar();
+        } else if (res && res.error) {
+          setStatus(res.error, true);
         }
       })
-      .catch(function () {});
+      .catch(function () {
+        if (seq !== uiState.selectReqSeq) return;
+        setStatus("切换规则失败，请检查服务连接", true);
+      });
   }
 
   function parseRuleResponse(r) {
@@ -504,7 +220,7 @@
         res = null;
       }
       if (!r.ok) {
-        if (r.status === 404) {
+        if (r.status === 404 && (!res || !res.error || res.error === "Not found")) {
           return { error: "后端未加载规则接口 (404)，请重启 python3 app.py" };
         }
         return { error: (res && res.error) ? res.error : ("请求失败 (" + r.status + ")") };
@@ -633,12 +349,8 @@
   }
 
   function buildLayerColorMap() {
-    var map = {};
     var layers = (uiState.lastState && uiState.lastState.data && uiState.lastState.data.layers) || [];
-    for (var i = 0; i < layers.length; i++) {
-      map[layers[i].id] = layers[i].color;
-    }
-    return map;
+    return Utils.buildLayerColorMap(layers);
   }
 
   function renderRuleBar() {
@@ -764,7 +476,7 @@
     var bodyHtml = displayRows.map(function (r, idx) {
       var pct = Math.max(2, Math.round((r.label_count / maxCount) * 100));
       var hex = layerColorMap[r.layer] || "#94a3b8";
-      var layerStyle = "color:" + hex + ";background:" + hexToRgba(hex, 0.14) + ";border-color:" + hexToRgba(hex, 0.34) + ";";
+      var layerStyle = Utils.layerBadgeStyle(r.layer, layerColorMap);
       var isExpanded = Boolean(uiState.expandedIds[r.table_id]);
 
       var rowHtml =
@@ -904,23 +616,43 @@
         '<div id="label-stats-table-wrap"></div>' +
       "</section>";
 
-    var onEditorInput = function () {
+    var onMetaInput = function () {
+      var nameEl = document.getElementById("lr-name");
+      var descEl = document.getElementById("lr-desc");
+      uiState.draft.name = nameEl ? nameEl.value : "";
+      uiState.draft.description = descEl ? descEl.value : "";
+      uiState.dirty = true;
+      renderRuleBar();
+    };
+    var debouncedUpdateDynamic = Utils.debounce(updateDynamicAreas, 80);
+    var onFilterTextInput = function () {
+      readDraftFromInputs();
+      uiState.dirty = true;
+      renderRuleBar();
+      debouncedUpdateDynamic();
+    };
+    var onFilterChangeImmediate = function () {
       readDraftFromInputs();
       uiState.dirty = true;
       updateDynamicAreas();
     };
+    ["lr-name", "lr-desc"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener("input", onMetaInput);
+    });
     [
-      "lr-name", "lr-desc", "lr-schema-include", "lr-schema-exclude",
+      "lr-schema-include", "lr-schema-exclude",
       "lr-table-include", "lr-table-exclude", "lr-col-include", "lr-col-exclude",
       "lr-antijoin-patterns"
     ].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el) el.addEventListener("input", onEditorInput);
+      if (el) el.addEventListener("input", onFilterTextInput);
     });
     var chk = document.getElementById("lr-antijoin-enabled");
-    if (chk) chk.addEventListener("change", onEditorInput);
+    if (chk) chk.addEventListener("change", onFilterChangeImmediate);
 
     document.getElementById("btn-lr-new").addEventListener("click", function () {
+      if (!confirmDiscardDirty()) return;
       uiState.editingRuleId = null;
       uiState.draft = emptyRuleDraft();
       uiState.dirty = false;

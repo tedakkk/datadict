@@ -1,325 +1,62 @@
 # -*- coding: utf-8 -*-
-import csv, io, json, os, posixpath, re
-from collections import Counter, OrderedDict
+import json
+import os
+import posixpath
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-from socketserver import ThreadingMixIn
+from socketserver import TCPServer, ThreadingMixIn
 from urllib.parse import parse_qs, unquote, urlparse
 
 from filter_store import FilterRuleStore
+from parser import (
+    CANONICAL_KEYS,
+    CUSTOM_LAYER_PALETTE,
+    HEADER_ALIASES,
+    STANDARD_DW_LAYERS,
+    STANDARD_DW_SET,
+    STANDARD_LAYER_META,
+    build_key_edges,
+    infer_layer,
+    is_candidate_key_column,
+    normalize_row,
+    parse_csv_text,
+)
 from version_store import VersionStore
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
 SAMPLE_CSV = os.path.join(BASE_DIR, "sample_data.csv")
-HEADER_ALIASES = {
-    "schema": "schema", "db": "schema", "database": "schema",
-    "table": "table", "table_name": "table",
-    "columns": "columns", "column": "columns", "column_name": "columns",
-    "column_comment": "column_comment", "comment": "column_comment",
-    "data_type": "data_type", "type": "data_type",
-    "source": "source",
-    "logic_desc": "logic_desc", "logic": "logic_desc",
-    "layer": "layer", "tier": "layer", "domain": "layer", "category": "layer", "subject": "layer",
-    "分层": "layer", "层级": "layer", "主题域": "layer",
-    "upstream": "upstream", "related_tables": "upstream", "related_table": "upstream",
-    "parent_table": "upstream", "parent": "upstream", "上游表": "upstream", "关联表": "upstream",
-}
+MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.environ.get("DATADICT_MAX_UPLOAD_MB", "50")) * 1024 * 1024
 
-CANONICAL_KEYS = (
-    "schema", "table", "columns", "column_comment", "data_type",
-    "source", "logic_desc", "layer", "upstream",
-)
-
-STANDARD_DW_LAYERS = ("ADS", "DWS", "DWD", "DIM", "ODS", "OTHER")
-STANDARD_DW_SET = set(STANDARD_DW_LAYERS)
-STANDARD_LAYER_META = {
-    "ODS": ("#38bdf8", "ODS 贴源层"),
-    "DIM": ("#a78bfa", "DIM 维度层"),
-    "DWD": ("#2dd4bf", "DWD 明细层"),
-    "DWS": ("#fbbf24", "DWS 汇总层"),
-    "ADS": ("#fb7185", "ADS 应用层"),
-    "OTHER": ("#94a3b8", "OTHER"),
-}
-CUSTOM_LAYER_PALETTE = [
-    "#38bdf8", "#2dd4bf", "#a78bfa", "#fbbf24", "#fb7185",
-    "#60a5fa", "#34d399", "#f472b6", "#fb923c", "#c084fc",
-]
-
-GENERIC_NON_KEY_COLS = set([
-    "id", "dt", "pt", "ds", "p_date", "biz_date", "etl_date", "load_date", "data_date",
-    "snap_date", "stat_date", "run_date", "as_of_date", "bus_date", "create_time",
-    "update_time", "created_at", "updated_at", "etl_time", "seq", "seq_no", "row_id",
-    "batch_id", "batch_no", "job_id", "etl_batch_id", "etl_job_id", "source_id",
-    "src_sys_cd", "src_sys_id", "sys_id", "sys_cd", "tenant_id", "org_id", "org_cd",
-    "branch_id", "branch_cd", "branch_no", "dept_id", "dept_cd", "ccy_cd", "currency_cd",
-    "currency_code", "curr_cd", "status", "status_cd", "status_code", "sts_cd", "type_cd",
-    "type_code", "flag", "ind", "country_cd", "country_code", "region_cd", "city_code",
-    "channel_cd", "channel_code", "operator_id", "create_user_id", "update_user_id",
-    "created_by", "updated_by", "version", "ver_no",
+STATIC_FILES = frozenset([
+    "index.html",
+    "style.css",
+    "utils.js",
+    "scene3d.js",
+    "explorer.js",
+    "label_engine.js",
+    "label_stats.js",
+    "analytics.js",
+    "versions.js",
+    "app.js",
 ])
-NON_KEY_PREFIXES = ("etl_", "create_", "update_", "load_", "audit_")
-NON_KEY_SUFFIXES = (
-    "_dt", "_date", "_time", "_ts", "_amt", "_cnt", "_qty", "_rate",
-    "_pct", "_flag", "_ind", "_status", "_sts", "_desc", "_name", "_nm",
-)
-KEY_SUFFIX_RE = re.compile(r"(?:^|_)(?:id|no|num|nbr|code|cd|key|cif|acct|cust|prod|card)$")
-KEY_COMPACT_RE = re.compile(
-    r"(?:cust|customer|acct|account|prod|product|txn|tran|trans|card|cif|user|order|sku|loan|dep|deposit|client|party|contract|policy)(?:id|no|num|nbr|cd|code|key)$"
-)
-STEM_STRIP_RE = re.compile(r"_?(?:id|no|num|nbr|code|cd|key)$")
+ALLOWED_DOC_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".svg")
 
 
-def infer_layer(schema, table):
-    schema_lower = (schema or "").lower()
-    table_lower = (table or "").lower()
-    tokens = set(t for t in re.split(r"[^a-z0-9]+", schema_lower + "_" + table_lower) if t)
-    for prefix in ("ods", "dim", "dwd", "dws", "ads"):
-        if prefix in tokens:
-            return prefix.upper()
-    keyword_layers = (
-        (("transaction", "txn", "trans"), "Transaction"),
-        (("account", "acct"), "Account"),
-        (("product", "prod"), "Product"),
-        (("customer", "cust"), "Customer"),
-    )
-    for keywords, label in keyword_layers:
-        if any(kw in table_lower for kw in keywords):
-            return label
-    schema_tokens = set(t for t in re.split(r"[^a-z0-9]+", schema_lower) if t)
-    if schema_lower == "sas" or "sas" in schema_tokens:
-        return "SAS"
-    return "OTHER"
-
-
-def is_candidate_key_column(col_name):
-    col = (col_name or "").strip().lower()
-    if not col or col in GENERIC_NON_KEY_COLS:
-        return False
-    if col.startswith(NON_KEY_PREFIXES) or col.endswith(NON_KEY_SUFFIXES):
-        return False
-    return bool(KEY_SUFFIX_RE.search(col) or KEY_COMPACT_RE.search(col))
-
-
-def normalize_row(raw_row):
-    norm = {k: "" for k in CANONICAL_KEYS}
-    for k, v in raw_row.items():
-        if k is not None:
-            norm_key = re.sub(r"[\s\-]+", "_", k.strip().lower())
-            key = HEADER_ALIASES.get(norm_key)
-            if key:
-                norm[key] = (v or "").strip()
-    return norm
-
-
-def build_key_edges(rows, tables_map):
-    col_to_tables_set = {}
-    for row in rows:
-        col = row["columns"].strip().lower()
-        if is_candidate_key_column(col):
-            col_to_tables_set.setdefault(col, set()).add(row["table_id"])
-
-    total_tables = len(tables_map)
-    max_tables = total_tables if total_tables < 10 else max(8, int(total_tables * 0.45))
-
-    pair_info = {}
-    for col in sorted(col_to_tables_set.keys()):
-        tids = sorted(col_to_tables_set[col])
-        if len(tids) < 2 or len(tids) > max_tables:
-            continue
-        stem = STEM_STRIP_RE.sub("", col)
-        hubs = []
-        if len(stem) >= 3:
-            for tid in tids:
-                t = tables_map[tid]
-                if stem in t["table"].lower() or stem in t["layer"].lower():
-                    hubs.append(tid)
-
-        pairs_to_add = []
-        if len(tids) == 2:
-            if len(hubs) == 1:
-                other = tids[1] if tids[0] == hubs[0] else tids[0]
-                pairs_to_add.append((hubs[0], other, True))
-            else:
-                pairs_to_add.append((tids[0], tids[1], False))
-        elif 1 <= len(hubs) <= 2:
-            for h in hubs:
-                for other in tids:
-                    if other != h:
-                        pairs_to_add.append((h, other, True))
-        elif len(tids) <= 6:
-            for i in range(len(tids)):
-                for j in range(i + 1, len(tids)):
-                    pairs_to_add.append((tids[i], tids[j], False))
-        else:
-            continue
-
-        for src, dst, is_hub_oriented in pairs_to_add:
-            pair_key = (src, dst) if src < dst else (dst, src)
-            entry = pair_info.get(pair_key)
-            if entry is None:
-                pair_info[pair_key] = {
-                    "source": src,
-                    "target": dst,
-                    "has_hub": is_hub_oriented,
-                    "keys": set([col]),
-                }
-            else:
-                if is_hub_oriented and not entry["has_hub"]:
-                    entry["source"] = src
-                    entry["target"] = dst
-                    entry["has_hub"] = True
-                entry["keys"].add(col)
-
-    edges = []
-    for entry in pair_info.values():
-        sorted_keys = sorted(entry["keys"])
-        edges.append({
-            "source": entry["source"],
-            "target": entry["target"],
-            "kind": "key",
-            "keys": sorted_keys,
-            "label": "关联键: " + ", ".join(sorted_keys),
-        })
-    edges.sort(key=lambda e: (e["source"], e["target"]))
-    return edges
-
-
-def parse_csv_text(text, filename="sample_data.csv"):
-    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
-    rows, tables_map = [], OrderedDict()
-    explicit_layer_by_tid = {}
-    has_explicit_layer = False
-    for raw in reader:
-        row = normalize_row(raw)
-        if not row["schema"] or not row["table"] or not row["columns"]:
-            continue
-        tid = "{0}.{1}".format(row["schema"], row["table"])
-        row["table_id"] = tid
-        if row["layer"]:
-            has_explicit_layer = True
-            if tid not in explicit_layer_by_tid:
-                explicit_layer_by_tid[tid] = row["layer"]
-        rows.append(row)
-        if tid not in tables_map:
-            table_name = row["table"]
-            prefix = (table_name.split("_", 1)[0].lower() + "_*") if "_" in table_name else "(无前缀)"
-            tables_map[tid] = {
-                "id": tid, "schema": row["schema"], "table": table_name, "layer": "",
-                "prefix": prefix,
-                "column_count": 0, "commented_count": 0, "sources": [], "data_types": [],
-            }
-        t = tables_map[tid]
-        t["column_count"] += 1
-        if row["column_comment"]:
-            t["commented_count"] += 1
-        if row["source"] and row["source"] not in t["sources"]:
-            t["sources"].append(row["source"])
-        if row["data_type"] and row["data_type"] not in t["data_types"]:
-            t["data_types"].append(row["data_type"])
-
-    canonical_layers = {}
-    seen_layers = []
-    for tid, t in tables_map.items():
-        raw_layer = explicit_layer_by_tid.get(tid) or infer_layer(t["schema"], t["table"])
-        lower = raw_layer.lower()
-        if lower in ("ods", "dim", "dwd", "dws", "ads", "other"):
-            display_layer = lower.upper()
-        else:
-            display_layer = canonical_layers.setdefault(lower, raw_layer)
-        t["layer"] = display_layer
-        if display_layer not in seen_layers:
-            seen_layers.append(display_layer)
-
-    for row in rows:
-        row["layer"] = tables_map[row["table_id"]]["layer"]
-
-    known_full = set(tables_map.keys())
-    short_to_full = {}
-    for tid, t in tables_map.items():
-        short_to_full.setdefault(t["table"].lower(), []).append(tid)
-
-    lineage_set = set()
-    for row in rows:
-        dst = row["table_id"]
-        hay = " ".join([row["source"], row["logic_desc"], row["upstream"]]).lower()
-        if not hay.strip():
-            continue
-        for src in known_full:
-            if src != dst and src.lower() in hay:
-                lineage_set.add((src, dst))
-        for short_name, full_ids in short_to_full.items():
-            if len(full_ids) == 1 and full_ids[0] != dst:
-                if re.search(r"(?<![a-z0-9_])" + re.escape(short_name) + r"(?![a-z0-9_])", hay):
-                    lineage_set.add((full_ids[0], dst))
-
-    lineage_edges = [
-        {"source": s, "target": d, "kind": "lineage", "keys": [], "label": "血缘依赖"}
-        for s, d in sorted(lineage_set)
-    ]
-    key_edges = build_key_edges(rows, tables_map)
-    all_edges = lineage_edges + key_edges
-
-    tables = []
-    for t in tables_map.values():
-        cnt = t["column_count"]
-        t["comment_coverage"] = round((t["commented_count"] * 100.0 / cnt), 1) if cnt else 0.0
-        t["primary_source"] = t["sources"][0] if t["sources"] else "Unknown"
-        tables.append(t)
-
-    layer_counts = Counter(t["layer"] for t in tables)
-    if set(seen_layers).issubset(STANDARD_DW_SET):
-        ordered_layer_ids = [lid for lid in STANDARD_DW_LAYERS if lid in seen_layers]
-    else:
-        ordered_layer_ids = [lid for lid in seen_layers if lid != "OTHER"]
-        if "OTHER" in seen_layers:
-            ordered_layer_ids.append("OTHER")
-
-    layers_meta = []
-    custom_idx = 0
-    for lid in ordered_layer_ids:
-        if lid in STANDARD_LAYER_META:
-            color, label = STANDARD_LAYER_META[lid]
-        else:
-            color = CUSTOM_LAYER_PALETTE[custom_idx % len(CUSTOM_LAYER_PALETTE)]
-            custom_idx += 1
-            label = lid
-        layers_meta.append({
-            "id": lid,
-            "label": label,
-            "color": color,
-            "count": layer_counts[lid],
-        })
-
-    total_cols = len(rows)
-    commented_cols = sum(1 for r in rows if r["column_comment"])
-    has_source = any(bool(r["source"]) for r in rows)
-    has_logic = any(bool(r["logic_desc"]) for r in rows)
-    lineage_count = len(lineage_edges)
-    key_count = len(key_edges)
-    default_edge_mode = "lineage" if lineage_count > 0 else ("key" if key_count > 0 else "all")
-    return {
-        "filename": filename,
-        "tables": tables,
-        "columns": rows,
-        "layers": layers_meta,
-        "edges": all_edges,
-        "stats": {
-            "table_count": len(tables),
-            "column_count": total_cols,
-            "schema_count": len(set(t["schema"] for t in tables)),
-            "edge_count": lineage_count if lineage_count > 0 else key_count,
-            "lineage_edge_count": lineage_count,
-            "key_edge_count": key_count,
-            "default_edge_mode": default_edge_mode,
-            "has_source": has_source,
-            "has_logic": has_logic,
-            "has_explicit_layer": has_explicit_layer,
-            "comment_coverage": round((commented_cols * 100.0 / total_cols), 1) if total_cols else 0.0,
-            "layers": dict(layer_counts),
-        },
-    }
+def resolve_listen_addr(environ=None):
+    env = os.environ if environ is None else environ
+    host = (env.get("HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    port_str = (
+        env.get("CDSW_APP_PORT")
+        or env.get("PORT")
+        or env.get("CDSW_READONLY_PORT")
+        or "8080"
+    ).strip()
+    return (host, int(port_str))
 
 
 def load_sample_data():
+    if not os.path.isfile(SAMPLE_CSV):
+        return parse_csv_text("", "sample_data.csv")
     with open(SAMPLE_CSV, "r", encoding="utf-8-sig") as f:
         return parse_csv_text(f.read(), "sample_data.csv")
 
@@ -343,41 +80,115 @@ def get_current_payload(version_id=None):
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self):
+        # Skip socket.getfqdn() inside HTTPServer.server_bind() to avoid DNS hangs in isolated containers (e.g. CML).
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
 
 class DataDictHandler(SimpleHTTPRequestHandler):
+    def _normalize_static_relpath(self, route):
+        decoded = unquote(route.split("?", 1)[0].split("#", 1)[0])
+        if "\\" in decoded:
+            return None
+        raw_parts = [p for p in decoded.split("/") if p]
+        if any(p == ".." or p.startswith(".") for p in raw_parts):
+            return None
+        clean = posixpath.normpath(decoded)
+        if clean in ("/", "."):
+            return "index.html"
+        rel = clean.lstrip("/")
+        if not rel:
+            return "index.html"
+        parts = rel.split("/")
+        if any(not p or p in (".", "..") or p.startswith(".") for p in parts):
+            return None
+        if rel in STATIC_FILES:
+            return rel
+        if len(parts) == 3 and parts[0] == "docs" and parts[1] == "screenshots":
+            if parts[2].lower().endswith(ALLOWED_DOC_EXTS):
+                return rel
+        return None
+
     def translate_path(self, path):
-        clean = posixpath.normpath(unquote(path.split("?", 1)[0].split("#", 1)[0]))
-        parts = [p for p in clean.split("/") if p and p not in (".", "..")]
-        return os.path.join(BASE_DIR, *parts) if parts else BASE_DIR
+        rel = self._normalize_static_relpath(urlparse(path).path)
+        if rel is None:
+            return os.path.join(BASE_DIR, "__forbidden__")
+        return os.path.join(BASE_DIR, *rel.split("/"))
+
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing disabled")
+        return None
+
+    def send_head(self):
+        route = urlparse(self.path).path
+        rel = self._normalize_static_relpath(route)
+        if rel is None:
+            self.send_error(404, "Not found")
+            return None
+        self.path = "/" + rel
+        return super(DataDictHandler, self).send_head()
 
     def end_headers(self):
-        if not self.path.split("?")[0].startswith("/api/"):
+        route = urlparse(self.path).path
+        if route != "/healthz" and not route.startswith("/api/"):
             self.send_header("Cache-Control", "no-cache")
         super(DataDictHandler, self).end_headers()
 
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, head_only=False):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
+
+    def _read_body(self, max_bytes):
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len if raw_len != "" else "0")
+        except (TypeError, ValueError):
+            return None, 400, "无效的 Content-Length"
+        if length < 0:
+            return None, 400, "无效的 Content-Length"
+        if length > max_bytes:
+            return None, 413, "请求体过大"
+        raw = self.rfile.read(length) if length > 0 else b""
+        return raw, None, None
 
     def _read_json_body(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+        raw, err_status, err_msg = self._read_body(MAX_JSON_BYTES)
+        if err_status is not None:
+            return None, err_status, err_msg
+        if not raw:
+            return {}, None, None
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return None
-        return payload if isinstance(payload, dict) else None
+            return None, 400, "无效的 JSON 请求体"
+        if not isinstance(payload, dict):
+            return None, 400, "无效的 JSON 请求体"
+        return payload, None, None
+
+    def do_HEAD(self):
+        if urlparse(self.path).path == "/healthz":
+            self._send_json(200, {"status": "ok"}, head_only=True)
+            return
+        super(DataDictHandler, self).do_HEAD()
 
     def do_GET(self):
         parsed_url = urlparse(self.path)
         route = parsed_url.path
         query = parse_qs(parsed_url.query)
+        if route == "/healthz":
+            self._send_json(200, {"status": "ok"})
+            return
         if route == "/api/meta":
             vid = (query.get("version") or [None])[0]
             try:
@@ -404,8 +215,6 @@ class DataDictHandler(SimpleHTTPRequestHandler):
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
             return
-        if self.path == "/":
-            self.path = "/index.html"
         super(DataDictHandler, self).do_GET()
 
     def do_POST(self):
@@ -415,7 +224,10 @@ class DataDictHandler(SimpleHTTPRequestHandler):
             self._send_json(200, get_current_payload("__sample__"))
             return
         if route == "/api/upload":
-            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            raw, err_status, err_msg = self._read_body(MAX_UPLOAD_BYTES)
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
             try:
                 text = raw.decode("utf-8-sig")
             except UnicodeDecodeError:
@@ -429,9 +241,9 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
         if route == "/api/versions/select":
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"error": "无效的 JSON 请求体"})
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
                 return
             vid = body.get("version")
             if vid == "__sample__" or not vid:
@@ -445,9 +257,9 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(404, {"error": str(exc)})
             return
         if route == "/api/filter-rules":
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"error": "无效的 JSON 请求体"})
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
                 return
             try:
                 self._send_json(200, FILTER_STORE.save_rule(body))
@@ -455,9 +267,9 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
         if route == "/api/filter-rules/select":
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"error": "无效的 JSON 请求体"})
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
                 return
             try:
                 self._send_json(200, FILTER_STORE.select_rule(body.get("id") or None))
@@ -465,8 +277,11 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(404, {"error": str(exc)})
             return
         if route == "/api/filter-rules/delete":
-            body = self._read_json_body()
-            if body is None or not body.get("id"):
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
+            if not body.get("id"):
                 self._send_json(400, {"error": "请提供要删除的规则 id"})
                 return
             try:
@@ -475,8 +290,11 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(404, {"error": str(exc)})
             return
         if route == "/api/versions/delete":
-            body = self._read_json_body()
-            if body is None or not body.get("version"):
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
+            if not body.get("version"):
                 self._send_json(400, {"error": "请提供要删除的 version 参数"})
                 return
             try:
@@ -516,6 +334,6 @@ class DataDictHandler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8080"))
-    print("Hive DataDict running at http://localhost:{0}".format(port))
-    ThreadingHTTPServer(("0.0.0.0", port), DataDictHandler).serve_forever()
+    host, port = resolve_listen_addr()
+    print("Hive DataDict running at http://{0}:{1}".format(host, port), flush=True)
+    ThreadingHTTPServer((host, port), DataDictHandler).serve_forever()
