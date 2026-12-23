@@ -85,6 +85,7 @@ DATADICT_MAX_UPLOAD_MB=100 python3 app.py
 - **依赖按需加载**：未调用 Atlas 同步时保持纯标准库零依赖启动；开启 Kerberos 直连时使用环境中的 `requests` 与 `requests_kerberos`（Cloudera CML 默认已预装）。
 - **地址自动探测**：优先读取 `DATADICT_ATLAS_URL` / `ATLAS_URL` 环境变量，其次扫描常见 Cloudera 配置目录（`/etc/hive`、`/etc/spark`、`/etc/atlas`、`/etc/hadoop`、`/opt/cloudera`）中的 `atlas.rest.address`。支持逗号分隔的 HA 地址。
 - **白名单配置持久化**：保存在 `versions/atlas_config.json`（已随 `versions/` 加入 `.gitignore`，可通过 `DATADICT_ATLAS_CONFIG_PATH` 覆盖）。支持勾选整库（可叠加表名通配符/排除规则）或展开某库精确勾选指定表。
+- **分层策略（Layer）**：支持读取 Atlas `classifications` / `meanings` / `labels` 并提供 5 种分层策略：`auto`（默认：自定义规则 → Atlas 标签 → 数仓前缀 → 多库按 Schema / 单库按表前缀）、`schema`、`prefix`（3 段及以上取前 2 段如 `dep_account_cash` → `DEP_ACCOUNT`，2 段取第 1 段）、`lineage`（按血缘层级 `L0`..`L10` 自底向上分层）、`dw_only`；可叠加自定义规则（如 `raw_*, stg_* = STG`、`mart_db.* = MART`）。
 - **可选定时同步（CML Job）**：可复用页面保存的同一份白名单配置，通过 CML Job 定时运行：
 
 ```bash

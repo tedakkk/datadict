@@ -380,6 +380,7 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 "atlas_url", "auth_mode", "databases", "tables",
                 "table_include_patterns", "table_exclude_patterns",
                 "include_lineage", "skip_empty_tables", "max_tables",
+                "layer_strategy", "layer_rules",
             )
             override_cfg = None
             if isinstance(body.get("config"), dict):
@@ -400,6 +401,13 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(202, status)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(409, {"error": str(exc)})
+            return
+        if route == "/api/atlas/sync/cancel":
+            try:
+                status = ATLAS_SYNC_MANAGER.cancel_sync()
+                self._send_json(200, status)
             except RuntimeError as exc:
                 self._send_json(409, {"error": str(exc)})
             return

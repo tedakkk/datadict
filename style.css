@@ -322,6 +322,12 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
   padding: 7px 10px; border-radius: 8px; font-size: 12px; line-height: 1.45;
   color: var(--accent); background: var(--accent-soft); border: 1px solid rgba(56, 189, 248, 0.3);
 }
+.atlas-inline-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.atlas-empty-cta { margin-top: 10px; }
+.atlas-row-fetch { flex-shrink: 0; font-size: 11px; padding: 2px 7px; }
+.atlas-progress-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.atlas-progress-meta { color: var(--muted); font-size: 11px; }
+.atlas-progress.is-cancelled { border-color: rgba(251, 191, 36, 0.42); background: rgba(251, 191, 36, 0.08); color: var(--dws); }
 .atlas-inline-banner.is-error { color: var(--ads); background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.34); }
 .atlas-list { flex: 1; min-height: 180px; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding-right: 2px; }
 .atlas-list-empty { padding: 20px 10px; text-align: center; font-size: 12px; color: var(--muted); }
@@ -342,6 +348,13 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
 .atlas-row-comment { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
 .atlas-load-more { display: flex; justify-content: center; padding: 8px 0; }
 .atlas-options-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.atlas-field-wide { grid-column: 1 / -1; }
+.rule-field select {
+  width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-solid); color: var(--text); font-size: 13px; font-family: inherit; outline: none;
+  transition: border-color .18s, box-shadow .18s;
+}
+.rule-field select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .atlas-check-row { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
 .atlas-progress { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: rgba(127, 145, 175, 0.06); display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
 .atlas-progress.is-running { border-color: rgba(56, 189, 248, 0.4); }

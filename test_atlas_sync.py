@@ -13,15 +13,17 @@ from urllib.parse import parse_qs, urlparse
 
 import app as datadict_app
 import parser as dd_parser
-from atlas_client import AtlasClient, AtlasError, extract_upstream_lineage, parse_qualified_name
+from atlas_client import AtlasClient, AtlasError, _extract_table_record, extract_upstream_lineage, parse_qualified_name
 from atlas_config import (
     AtlasConfigStore,
     detect_atlas_url,
+    match_layer_rule,
     matches_table_filter,
     normalize_config,
+    normalize_layer_rules,
     parse_atlas_urls,
 )
-from atlas_sync import AtlasSyncManager, resolve_whitelist_tables, rows_to_csv_text
+from atlas_sync import AtlasSyncManager, assign_table_layers, resolve_whitelist_tables, rows_to_csv_text
 from version_store import VersionStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -489,10 +491,337 @@ def test_helpers_and_node_syntax():
             raise AssertionError("node --check failed for {0}:\n{1}".format(js_file, proc.stderr))
 
 
+def test_raw_count_pagination_and_bisect_and_close():
+    closed = []
+
+    class FakeSession(object):
+        def __init__(self, idx):
+            self.idx = idx
+
+        def close(self):
+            closed.append(self.idx)
+
+    counter = {"n": 0}
+
+    def factory(_mode):
+        counter["n"] += 1
+        return FakeSession(counter["n"])
+
+    client = AtlasClient("http://mock-atlas:31000", auth_mode="none", session_factory=factory)
+    # Create sessions in two threads and verify close() closes all of them
+    _ = client._get_session()
+    t = threading.Thread(target=client._get_session)
+    t.start()
+    t.join()
+    client.close()
+    assert sorted(closed) == [1, 2], closed
+
+    # raw_count pagination where one returned entity is from a wrong schema and filtered out
+    pages = [
+        {
+            "entities": [
+                {"guid": "g1", "typeName": "hive_table", "attributes": {"name": "t1", "qualifiedName": "dwd_mart.t1@cm"}},
+                {"guid": "g-wrong", "typeName": "hive_table", "attributes": {"name": "t_bad", "qualifiedName": "other_db.t_bad@cm"}},
+            ],
+            "approximateCount": 3,
+        },
+        {
+            "entities": [
+                {"guid": "g2", "typeName": "hive_table", "attributes": {"name": "t2", "qualifiedName": "dwd_mart.t2@cm"}},
+            ],
+            "approximateCount": 3,
+        },
+    ]
+    seen_offsets = []
+
+    class PageClient(object):
+        def list_tables(self, db, query="", limit=200, offset=0):
+            seen_offsets.append(offset)
+            raw = pages[0] if offset == 0 else pages[1]
+            ents = raw["entities"]
+            # Simulate AtlasClient.list_tables behavior
+            kept = [
+                {"guid": e["guid"], "schema": e["attributes"]["qualifiedName"].split(".")[0], "name": e["attributes"]["name"]}
+                for e in ents
+                if e["attributes"]["qualifiedName"].startswith(db + ".")
+            ]
+            return {
+                "database": db,
+                "tables": kept,
+                "approximate_count": raw["approximateCount"],
+                "offset": offset,
+                "limit": limit,
+                "raw_count": len(ents),
+                "has_more": (offset + len(ents)) < raw["approximateCount"],
+            }
+
+    resolved, _ = resolve_whitelist_tables(PageClient(), {
+        "databases": ["dwd_mart"],
+        "tables": {},
+        "table_include_patterns": [],
+        "table_exclude_patterns": [],
+        "max_tables": 50,
+    })
+    assert seen_offsets == [0, 2], seen_offsets
+    assert [r["guid"] for r in resolved] == ["g1", "g2"], resolved
+
+    # fetch_tables_bulk bisection fallback: batch with g-bad returns 500, others succeed
+    bisect_calls = []
+
+    class BisectClient(AtlasClient):
+        def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+            bisect_calls.append((path, params))
+            if path == "/api/atlas/v2/entity/bulk":
+                guids = [v for k, v in params if k == "guid"]
+                if "g-bad" in guids:
+                    raise AtlasError("simulated 500", status_code=500)
+                return {
+                    "entities": [
+                        {
+                            "guid": g,
+                            "status": "ACTIVE",
+                            "attributes": {"name": g, "qualifiedName": "dwd_mart." + g + "@cm"},
+                            "relationshipAttributes": {"columns": [], "partitionKeys": []},
+                        }
+                        for g in guids
+                    ],
+                    "referredEntities": {},
+                }
+            if path.endswith("/g-bad"):
+                raise AtlasError("poison entity", status_code=500)
+            gid = path.rsplit("/", 1)[-1]
+            return {
+                "entity": {
+                    "guid": gid,
+                    "status": "ACTIVE",
+                    "attributes": {"name": gid, "qualifiedName": "dwd_mart." + gid + "@cm"},
+                    "relationshipAttributes": {"columns": [], "partitionKeys": []},
+                },
+                "referredEntities": {},
+            }
+
+    bc = BisectClient("http://mock-atlas:31000", auth_mode="none")
+    recs, warns = bc.fetch_tables_bulk(["g1", "g2", "g-bad", "g3"], batch_size=4, max_workers=1)
+    assert sorted(r["guid"] for r in recs) == ["g1", "g2", "g3"], recs
+    assert any("g-bad" in w for w in warns), warns
+    assert any("二分重试" in w for w in warns), warns
+
+
+def test_lineage_circuit_breaker_and_cancel():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        vstore = VersionStore(os.path.join(tmpdir, "versions"), dd_parser.parse_csv_text)
+        cstore = AtlasConfigStore(os.path.join(tmpdir, "versions", "atlas_config.json"))
+        cstore.save_config({
+            "atlas_url": "http://mock-atlas:31000",
+            "auth_mode": "none",
+            "databases": ["dwd_mart"],
+            "tables": {},
+            "include_lineage": True,
+            "skip_empty_tables": True,
+            "max_tables": 50,
+        })
+
+        # 1. Circuit breaker skips remaining slow/failing lineage calls while still saving columns
+        lin_calls = {"count": 0}
+        lin_lock = threading.Lock()
+        closed_flag = {"closed": False}
+
+        class SlowLineageClient(object):
+            def list_tables(self, db, query="", limit=200, offset=0):
+                tables = [{"guid": "g{0}".format(i), "schema": db, "name": "tbl_{0}".format(i)} for i in range(12)]
+                return {"database": db, "tables": tables, "raw_count": len(tables), "has_more": False}
+
+            def fetch_tables_bulk(self, guids, batch_size=8, max_workers=3, progress_cb=None, cancel_event=None):
+                recs = [
+                    {
+                        "guid": g,
+                        "schema": "dwd_mart",
+                        "table": "tbl_" + g[1:],
+                        "layer": "DWD",
+                        "columns": [{"name": "id", "data_type": "STRING", "comment": "", "is_partition": False}],
+                    }
+                    for g in guids
+                ]
+                if progress_cb:
+                    progress_cb(len(guids), len(guids))
+                return recs, []
+
+            def fetch_table_lineage(self, guid):
+                with lin_lock:
+                    lin_calls["count"] += 1
+                time.sleep(0.05)
+                raise AtlasError("lineage timeout", status_code=504)
+
+            def close(self):
+                closed_flag["closed"] = True
+
+        manager = AtlasSyncManager(
+            cstore,
+            vstore,
+            client_factory=lambda u, m: SlowLineageClient(),
+            lineage_max_consecutive_failures=3,
+        )
+        manager.start_sync(version_label="2026-12-23")
+        final_st = None
+        for _ in range(100):
+            st = manager.get_status()
+            if st["state"] in ("succeeded", "failed", "cancelled"):
+                final_st = st
+                break
+            time.sleep(0.03)
+        assert final_st is not None and final_st["state"] == "succeeded", final_st
+        assert closed_flag["closed"] is True
+        assert final_st["result"]["table_count"] == 12
+        assert final_st["result"]["skipped_lineage_count"] == 12, final_st["result"]
+        assert lin_calls["count"] < 12, lin_calls
+        assert any("熔断" in w for w in final_st["result"]["warnings"]), final_st["result"]["warnings"]
+
+        # 2. Cancel endpoint cancels an active sync cleanly
+        orig_versions = datadict_app.VERSION_STORE
+        orig_cfg = datadict_app.ATLAS_CONFIG_STORE
+        orig_sync = datadict_app.ATLAS_SYNC_MANAGER
+        gate = threading.Event()
+
+        class BlockingClient(SlowLineageClient):
+            def fetch_table_lineage(self, guid):
+                gate.wait(timeout=2.0)
+                return {"upstream_tables": [], "external_sources": []}
+
+        cancel_mgr = AtlasSyncManager(cstore, vstore, client_factory=lambda u, m: BlockingClient())
+        datadict_app.VERSION_STORE = vstore
+        datadict_app.ATLAS_CONFIG_STORE = cstore
+        datadict_app.ATLAS_SYNC_MANAGER = cancel_mgr
+        app_server = datadict_app.ThreadingHTTPServer(("127.0.0.1", 0), datadict_app.DataDictHandler)
+        app_port = app_server.server_address[1]
+        app_thread = threading.Thread(target=app_server.serve_forever, daemon=True)
+        app_thread.start()
+        try:
+            st_c, _ = _http_json(app_port, "/api/atlas/sync/cancel", "POST", {})
+            assert st_c == 409, st_c
+            st_s, _ = _http_json(app_port, "/api/atlas/sync", "POST", {"version": "cancel-test"})
+            assert st_s == 202, st_s
+            time.sleep(0.1)
+            st_cancel, cancel_res = _http_json(app_port, "/api/atlas/sync/cancel", "POST", {})
+            assert st_cancel == 200 and cancel_res["state"] == "running", (st_cancel, cancel_res)
+            gate.set()
+            cancelled_st = None
+            for _ in range(100):
+                st_p, p_res = _http_json(app_port, "/api/atlas/sync/status")
+                assert st_p == 200
+                if p_res["state"] in ("cancelled", "succeeded", "failed"):
+                    cancelled_st = p_res
+                    break
+                time.sleep(0.03)
+            assert cancelled_st is not None and cancelled_st["state"] == "cancelled", cancelled_st
+        finally:
+            gate.set()
+            app_server.shutdown()
+            app_server.server_close()
+            datadict_app.VERSION_STORE = orig_versions
+            datadict_app.ATLAS_CONFIG_STORE = orig_cfg
+            datadict_app.ATLAS_SYNC_MANAGER = orig_sync
+
+
+def test_layer_strategies_and_atlas_labels():
+    # normalize_layer_rules & match_layer_rule
+    rules = normalize_layer_rules("raw_*, stg_* = STG\nmart_db.* -> MART\ncore_db: CORE\n")
+    assert len(rules) == 4, rules
+    assert match_layer_rule("any_db", "raw_order", rules) == "STG"
+    assert match_layer_rule("any_db", "stg_user", rules) == "STG"
+    assert match_layer_rule("mart_db", "kpi_1d", rules) == "MART"
+    assert match_layer_rule("core_db", "acct", rules) == "CORE"
+    assert match_layer_rule("other_db", "plain_tbl", rules) == ""
+
+    # normalize_config validates layer_strategy
+    cfg = normalize_config({"layer_strategy": "lineage", "layer_rules": "a_* = A"})
+    assert cfg["layer_strategy"] == "lineage" and cfg["layer_rules"] == [{"pattern": "a_*", "layer": "A"}]
+    try:
+        normalize_config({"layer_strategy": "invalid_mode"})
+        raise AssertionError("Expected ValueError for invalid layer_strategy")
+    except ValueError:
+        pass
+
+    # Atlas 2.x labels extraction fallback when classifications/meanings are empty
+    rec = _extract_table_record(
+        {
+            "guid": "t-lbl",
+            "status": "ACTIVE",
+            "attributes": {"name": "cust_tbl", "qualifiedName": "db1.cust_tbl@cm"},
+            "classifications": [],
+            "meanings": [],
+            "labels": ["  ", "BRONZE"],
+            "relationshipAttributes": {"columns": [], "partitionKeys": []},
+        },
+        {},
+    )
+    assert rec is not None and rec["layer"] == "BRONZE", rec
+
+    sample_cols = [{"name": "id", "data_type": "STRING", "comment": "", "is_partition": False}]
+    multi_db_recs = [
+        {"guid": "g1", "schema": "alpha_db", "table": "t_base", "layer": "", "columns": sample_cols},
+        {"guid": "g2", "schema": "beta_db", "table": "t_mid", "layer": "", "columns": sample_cols},
+        {"guid": "g3", "schema": "gamma_db", "table": "t_top", "layer": "", "columns": sample_cols},
+    ]
+    lin_map = {
+        "g1": {"upstream_tables": [], "external_sources": []},
+        "g2": {"upstream_tables": ["alpha_db.t_base"], "external_sources": []},
+        "g3": {"upstream_tables": ["beta_db.t_mid"], "external_sources": []},
+    }
+
+    # auto + multi-schema fallback -> schema names
+    l_auto, _ = assign_table_layers(multi_db_recs, lin_map, layer_strategy="auto")
+    assert l_auto[("alpha_db", "t_base")] == "alpha_db"
+    assert l_auto[("beta_db", "t_mid")] == "beta_db"
+
+    # auto + single-schema non-DW prefix fallback -> prefix names (2-token takes first segment)
+    single_db_recs = [
+        {"guid": "p1", "schema": "analytics", "table": "crm_user", "layer": "", "columns": sample_cols},
+        {"guid": "p2", "schema": "analytics", "table": "fin_ledger", "layer": "", "columns": sample_cols},
+    ]
+    l_single, _ = assign_table_layers(single_db_recs, {}, layer_strategy="auto")
+    assert l_single[("analytics", "crm_user")] == "CRM"
+    assert l_single[("analytics", "fin_ledger")] == "FIN"
+
+    # 3+ segment table names share first segment -> 2-segment prefix separates subdomains cleanly
+    dep_recs = [
+        {"guid": "d1", "schema": "banking", "table": "dep_account_cash", "layer": "", "columns": sample_cols},
+        {"guid": "d2", "schema": "banking", "table": "dep_account_balance_di", "layer": "", "columns": sample_cols},
+        {"guid": "d3", "schema": "banking", "table": "dep_txn_log", "layer": "", "columns": sample_cols},
+        {"guid": "d4", "schema": "banking", "table": "plain", "layer": "", "columns": sample_cols},
+    ]
+    l_dep_auto, _ = assign_table_layers(dep_recs, {}, layer_strategy="auto")
+    assert l_dep_auto[("banking", "dep_account_cash")] == "DEP_ACCOUNT"
+    assert l_dep_auto[("banking", "dep_account_balance_di")] == "DEP_ACCOUNT"
+    assert l_dep_auto[("banking", "dep_txn_log")] == "DEP_TXN"
+    assert l_dep_auto[("banking", "plain")] == "OTHER"
+    l_dep_pref, _ = assign_table_layers(dep_recs, {}, layer_strategy="prefix")
+    assert l_dep_pref[("banking", "dep_account_cash")] == "DEP_ACCOUNT"
+    assert l_dep_pref[("banking", "dep_txn_log")] == "DEP_TXN"
+    assert l_dep_pref[("banking", "plain")] == "OTHER"
+
+    # schema / prefix / dw_only / custom rules override
+    l_schema, _ = assign_table_layers(single_db_recs, {}, layer_strategy="schema")
+    assert l_schema[("analytics", "crm_user")] == "analytics"
+    l_prefix, _ = assign_table_layers(multi_db_recs, {}, layer_strategy="prefix")
+    assert l_prefix[("alpha_db", "t_base")] == "T"
+    l_dw, _ = assign_table_layers(multi_db_recs, {}, layer_strategy="dw_only")
+    assert l_dw[("alpha_db", "t_base")] == "OTHER"
+    l_rule, _ = assign_table_layers(multi_db_recs, lin_map, layer_strategy="auto", layer_rules="beta_db.* = CURATED")
+    assert l_rule[("beta_db", "t_mid")] == "CURATED"
+
+    # lineage strategy orders L2 -> L1 -> L0 through parse_csv_text
+    csv_lin, _ = rows_to_csv_text(multi_db_recs, lin_map, skip_empty_tables=True, layer_strategy="lineage")
+    parsed_lin = dd_parser.parse_csv_text(csv_lin, "atlas_lin.csv")
+    assert [l["id"] for l in parsed_lin["layers"]] == ["L2", "L1", "L0"], parsed_lin["layers"]
+
+
 def main():
     test_atlas_config()
     test_kerberos_auth_init_with_mock()
     test_atlas_client_and_app_endpoints()
+    test_raw_count_pagination_and_bisect_and_close()
+    test_lineage_circuit_breaker_and_cancel()
+    test_layer_strategies_and_atlas_labels()
     test_helpers_and_node_syntax()
     print("ALL ATLAS SYNC CHECKS PASSED")
 

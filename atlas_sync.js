@@ -13,7 +13,9 @@
     table_exclude_patterns: [],
     include_lineage: true,
     skip_empty_tables: true,
-    max_tables: 500
+    max_tables: 500,
+    layer_strategy: "auto",
+    layer_rules: []
   };
 
   var state = {
@@ -39,7 +41,8 @@
     onSynced: null,
     manualDbDraft: "",
     manualTblDraft: "",
-    tableSearchDraft: ""
+    tableSearchDraft: "",
+    layerRulesDraft: ""
   };
 
   function cloneConfig(src) {
@@ -60,8 +63,41 @@
       table_exclude_patterns: Array.isArray(s.table_exclude_patterns) ? s.table_exclude_patterns.slice() : [],
       include_lineage: s.include_lineage !== false,
       skip_empty_tables: s.skip_empty_tables !== false,
-      max_tables: Number(s.max_tables) > 0 ? Number(s.max_tables) : 500
+      max_tables: Number(s.max_tables) > 0 ? Number(s.max_tables) : 500,
+      layer_strategy: String(s.layer_strategy || "auto").toLowerCase(),
+      layer_rules: Array.isArray(s.layer_rules) ? s.layer_rules.map(function (r) {
+        return { pattern: String(r && r.pattern || ""), layer: String(r && r.layer || "") };
+      }).filter(function (r) { return r.pattern && r.layer; }) : []
     };
+  }
+
+  function formatLayerRulesText(rules) {
+    return (rules || []).map(function (r) {
+      return r.pattern + " = " + r.layer;
+    }).join("\n");
+  }
+
+  function parseLayerRulesText(raw) {
+    var out = [];
+    var seen = {};
+    String(raw || "").split(/[\r\n;；]+/).forEach(function (chunk) {
+      var line = chunk.trim();
+      if (!line) return;
+      var m = line.match(/^(.*?)(?:->|=|:)(.*)$/);
+      if (!m) return;
+      var left = m[1].trim();
+      var right = m[2].trim();
+      if (!left || !right) return;
+      left.split(/[,，]+/).forEach(function (part) {
+        var pat = part.trim();
+        if (!pat) return;
+        var key = pat.toLowerCase() + "\0" + right.toLowerCase();
+        if (seen[key]) return;
+        seen[key] = true;
+        out.push({ pattern: pat, layer: right });
+      });
+    });
+    return out;
   }
 
   function parsePatternText(raw) {
@@ -115,6 +151,9 @@
     } else if (existingKey) {
       state.config.databases = state.config.databases.filter(function (d) { return d !== existingKey; });
     }
+    state.activeDb = dbName;
+    var entry = getDbEntry(dbName);
+    state.tableSearchDraft = entry.query || "";
     renderModal();
   }
 
@@ -199,19 +238,61 @@
   }
 
   function handleSyncStatus(nextStatus) {
-    var wasRunning = state.wasRunning || (state.syncStatus && state.syncStatus.state === "running");
+    var prevState = state.syncStatus ? state.syncStatus.state : "idle";
+    var wasRunning = state.wasRunning || prevState === "running";
     state.syncStatus = nextStatus || { state: "idle" };
-    var isRunning = state.syncStatus.state === "running";
+    var curState = state.syncStatus.state;
+    var isRunning = curState === "running";
     state.wasRunning = isRunning;
     updateTopbarButton();
-    if (state.open) renderModal();
+    if (state.open) {
+      if (isRunning && prevState === "running" && document.getElementById("atlas-progress-slot")) {
+        updateProgressUI();
+      } else {
+        renderModal();
+      }
+    }
     if (isRunning) {
       schedulePoll();
     } else {
       stopPolling();
-      if (wasRunning && state.syncStatus.state === "succeeded" && typeof state.onSynced === "function") {
+      if (wasRunning && curState === "succeeded" && typeof state.onSynced === "function") {
         state.onSynced(state.syncStatus.result || {});
       }
+    }
+  }
+
+  function cancelSync() {
+    var cancelBtn = document.getElementById("atlas-btn-cancel");
+    if (cancelBtn) {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "取消中...";
+    }
+    fetchJson("/api/atlas/sync/cancel", { method: "POST" }).then(function (res) {
+      if (!res.ok) {
+        state.saveMsg = res.error;
+        state.saveIsError = true;
+        renderModal();
+        return;
+      }
+      handleSyncStatus(res.data);
+    });
+  }
+
+  function updateProgressUI() {
+    var slot = document.getElementById("atlas-progress-slot");
+    if (slot) {
+      slot.innerHTML = renderProgressHtml();
+      var cancelBtn = document.getElementById("atlas-btn-cancel");
+      if (cancelBtn) cancelBtn.addEventListener("click", cancelSync);
+    }
+    var isRunning = state.syncStatus && state.syncStatus.state === "running";
+    var saveBtn = document.getElementById("atlas-btn-save");
+    if (saveBtn) saveBtn.disabled = isRunning;
+    var syncBtn = document.getElementById("atlas-btn-sync");
+    if (syncBtn) {
+      syncBtn.disabled = isRunning;
+      syncBtn.textContent = isRunning ? "同步中..." : "保存并立即同步";
     }
   }
 
@@ -238,6 +319,7 @@
       }
       var data = res.data || {};
       state.config = cloneConfig(data.config || DEFAULT_CONFIG);
+      state.layerRulesDraft = formatLayerRulesText(state.config.layer_rules);
       state.detectedUrl = String(data.detected_url || "");
       state.dependencies = data.dependencies || { requests: true, requests_kerberos: true };
       if (!state.config.atlas_url && state.detectedUrl) {
@@ -353,7 +435,8 @@
       } else {
         entry.tables = list;
       }
-      entry.offset = offset + list.length;
+      var rawCnt = res.data.raw_count !== undefined ? Number(res.data.raw_count) : list.length;
+      entry.offset = offset + (isNaN(rawCnt) ? list.length : rawCnt);
       entry.hasMore = Boolean(res.data.has_more);
       entry.approx = Number(res.data.approximate_count || entry.tables.length);
       entry.loaded = true;
@@ -377,6 +460,7 @@
   }, 300);
 
   function saveConfigOnly() {
+    state.config.layer_rules = parseLayerRulesText(state.layerRulesDraft);
     state.saveMsg = "正在保存白名单配置...";
     state.saveIsError = false;
     renderModal();
@@ -390,6 +474,7 @@
         state.saveIsError = true;
       } else {
         state.config = cloneConfig(res.data.config || state.config);
+        state.layerRulesDraft = formatLayerRulesText(state.config.layer_rules);
         state.saveMsg = "白名单配置已保存";
         state.saveIsError = false;
       }
@@ -398,6 +483,7 @@
   }
 
   function saveAndSync() {
+    state.config.layer_rules = parseLayerRulesText(state.layerRulesDraft);
     var totals = getWhitelistTotals();
     if (totals.dbCount === 0 && totals.tableCount === 0) {
       state.saveMsg = "请至少选择一个 Database 或 Table 白名单";
@@ -489,19 +575,31 @@
     var st = state.syncStatus || {};
     if (!st.state || st.state === "idle") return "";
     var isRunning = st.state === "running";
+    var isCancelled = st.state === "cancelled";
     var pct = 0;
     if (isRunning && st.total > 0) {
       pct = Math.min(99, Math.round((st.current * 100) / st.total));
     } else if (st.state === "succeeded") {
       pct = 100;
     }
-    var stateClass = isRunning ? "is-running" : (st.state === "succeeded" ? "is-ok" : "is-error");
+    var stateClass = isRunning ? "is-running" : (st.state === "succeeded" ? "is-ok" : (isCancelled ? "is-cancelled" : "is-error"));
+    var metaParts = [];
+    if (st.total > 0 && isRunning) metaParts.push(st.current + " / " + st.total + " (" + pct + "%)");
+    if (Number(st.elapsed_sec) > 0) metaParts.push("耗时 " + Number(st.elapsed_sec).toFixed(1) + "s");
+    if (isRunning && Number(st.rate) > 0) metaParts.push(Number(st.rate).toFixed(1) + " 项/秒");
+    if (Number(st.skipped_lineage_count) > 0 && isRunning) metaParts.push("跳过血缘 " + st.skipped_lineage_count);
+
     var html = '<div class="atlas-progress ' + stateClass + '">';
     html += '<div class="atlas-progress-head">';
-    html += '<span>' + escapeHtml(st.message || (isRunning ? "同步中..." : st.error || "")) + '</span>';
-    if (st.total > 0 && isRunning) {
-      html += '<span class="mono">' + st.current + ' / ' + st.total + ' (' + pct + '%)</span>';
+    html += '<span>' + escapeHtml(st.message || (isRunning ? "同步中..." : (st.error || ""))) + '</span>';
+    html += '<div class="atlas-progress-right">';
+    if (metaParts.length > 0) {
+      html += '<span class="mono atlas-progress-meta">' + escapeHtml(metaParts.join(" · ")) + '</span>';
     }
+    if (isRunning) {
+      html += '<button type="button" id="atlas-btn-cancel" class="mini-link mini-link-danger">取消同步</button>';
+    }
+    html += '</div>';
     html += '</div>';
     if (isRunning || st.state === "succeeded") {
       html += '<div class="atlas-progress-track"><div class="atlas-progress-fill" style="width:' + pct + '%"></div></div>';
@@ -515,6 +613,9 @@
       html += '<span>血缘边 <b>' + (r.lineage_edge_count || 0) + '</b></span>';
       if (r.skipped_empty_tables > 0) {
         html += '<span>跳过空表 <b>' + r.skipped_empty_tables + '</b></span>';
+      }
+      if (r.skipped_lineage_count > 0) {
+        html += '<span>跳过血缘 <b>' + r.skipped_lineage_count + '</b></span>';
       }
       html += '<span>耗时 <b>' + r.duration_sec + 's</b></span>';
       html += '</div>';
@@ -540,7 +641,7 @@
     backdrop.classList.remove("hidden");
     modal.classList.remove("hidden");
 
-    // Preserve focus & cursor inside active input across rerenders.
+    // Preserve focus, cursor, and list scroll positions across rerenders.
     var activeEl = document.activeElement;
     var activeId = activeEl && modal.contains(activeEl) ? activeEl.id : "";
     var selStart = null;
@@ -549,6 +650,10 @@
       selStart = activeEl.selectionStart;
       selEnd = activeEl.selectionEnd;
     }
+    var prevDbList = document.getElementById("atlas-db-list");
+    var prevTblList = document.getElementById("atlas-tbl-list");
+    var dbScrollTop = prevDbList ? prevDbList.scrollTop : 0;
+    var tblScrollTop = prevTblList ? prevTblList.scrollTop : 0;
 
     var isRunning = state.syncStatus && state.syncStatus.state === "running";
     var totals = getWhitelistTotals();
@@ -574,6 +679,7 @@
               '</label>' +
               '<button type="button" class="atlas-row-name mono" data-select-db="' + escapeHtml(db) + '">' + escapeHtml(db) + '</button>' +
               badge +
+              '<button type="button" class="mini-link atlas-row-fetch" data-load-db="' + escapeHtml(db) + '" title="从 Atlas 获取该库的表列表">查表</button>' +
             '</div>'
           );
         }).join("");
@@ -586,7 +692,12 @@
       var entry = getDbEntry(state.activeDb);
       var pickedList = getSelectedTablesForDb(state.activeDb);
       var banner = activeWhole
-        ? '<div class="atlas-inline-banner">当前库已勾选为 <b>整库同步</b>（仍受下方通配符/排除规则约束）；取消左侧整库勾选后可按单表精确选择。</div>'
+        ? (
+          '<div class="atlas-inline-banner atlas-inline-banner-row">' +
+            '<span>当前库已勾选为 <b>整库同步</b>（仍受下方通配符/排除规则约束）。</span>' +
+            '<button type="button" id="atlas-switch-to-tables" class="mini-link">切换为按表勾选</button>' +
+          '</div>'
+        )
         : '';
       var tableItems = [];
       var seenNames = {};
@@ -607,7 +718,17 @@
       if (entry.loading && tableItems.length === 0) {
         tblRowsHtml = '<div class="atlas-list-empty">正在从 Atlas 加载表列表...</div>';
       } else if (entry.error) {
-        tblRowsHtml = '<div class="atlas-list-empty is-error">' + escapeHtml(entry.error) + '</div>';
+        tblRowsHtml =
+          '<div class="atlas-list-empty is-error">' +
+            '<div>' + escapeHtml(entry.error) + '</div>' +
+            '<button type="button" id="atlas-btn-fetch-tbls-empty" class="action-btn ghost atlas-empty-cta">重试获取 ' + escapeHtml(state.activeDb) + ' 的表列表</button>' +
+          '</div>';
+      } else if (!entry.loaded && tableItems.length === 0) {
+        tblRowsHtml =
+          '<div class="atlas-list-empty">' +
+            '<div>尚未加载该库的表列表</div>' +
+            '<button type="button" id="atlas-btn-fetch-tbls-empty" class="action-btn atlas-empty-cta">获取 ' + escapeHtml(state.activeDb) + ' 的表列表</button>' +
+          '</div>';
       } else if (tableItems.length === 0) {
         tblRowsHtml = '<div class="atlas-list-empty">当前筛选下暂无表</div>';
       } else {
@@ -627,10 +748,12 @@
         }
       }
 
+      var fetchBtnText = entry.loading ? "加载中..." : (entry.loaded ? "刷新表列表" : "获取表列表");
       rightPaneHtml =
         banner +
         '<div class="atlas-pane-tools">' +
           '<input id="atlas-tbl-search" type="text" placeholder="在 Atlas 中搜索表名（如 dwd_ / product）" value="' + escapeHtml(state.tableSearchDraft) + '" />' +
+          '<button type="button" id="atlas-btn-fetch-tbls" class="action-btn"' + (entry.loading ? " disabled" : "") + '>' + fetchBtnText + '</button>' +
           '<button type="button" id="atlas-tbl-select-all" class="action-btn ghost"' + (activeWhole ? " disabled" : "") + '>全选当前列表</button>' +
           '<button type="button" id="atlas-tbl-clear" class="action-btn ghost"' + (activeWhole || pickedList.length === 0 ? " disabled" : "") + '>清空本库</button>' +
         '</div>' +
@@ -638,7 +761,7 @@
           '<input id="atlas-manual-tbl" type="text" placeholder="手动添加表名（支持逗号分隔）" value="' + escapeHtml(state.manualTblDraft) + '"' + (activeWhole ? " disabled" : "") + ' />' +
           '<button type="button" id="atlas-add-tbl-btn" class="action-btn ghost"' + (activeWhole ? " disabled" : "") + '>+ 添加</button>' +
         '</div>' +
-        '<div class="atlas-list">' + tblRowsHtml + '</div>';
+        '<div id="atlas-tbl-list" class="atlas-list">' + tblRowsHtml + '</div>';
     }
 
     var missingDepHtml = "";
@@ -693,7 +816,7 @@
               '<input id="atlas-manual-db" type="text" placeholder="手动添加库名（支持逗号分隔）" value="' + escapeHtml(state.manualDbDraft) + '" />' +
               '<button type="button" id="atlas-add-db-btn" class="action-btn ghost">+ 添加</button>' +
             '</div>' +
-            '<div class="atlas-list">' + dbRowsHtml + '</div>' +
+            '<div id="atlas-db-list" class="atlas-list">' + dbRowsHtml + '</div>' +
           '</div>' +
           '<div class="atlas-pane">' +
             '<div class="atlas-pane-title">Table 白名单' + (state.activeDb ? (' · ' + escapeHtml(state.activeDb)) : '') + '<span>' + escapeHtml(activeCountText) + '</span></div>' +
@@ -713,12 +836,24 @@
           '<label class="rule-field">最大表数上限' +
             '<input id="atlas-max-tables" type="number" min="1" max="5000" value="' + escapeHtml(state.config.max_tables) + '" />' +
           '</label>' +
+          '<label class="rule-field">分层策略（Layer）' +
+            '<select id="atlas-layer-strategy">' +
+              '<option value="auto"' + (state.config.layer_strategy === "auto" ? " selected" : "") + '>智能分层（规则 → Atlas 标签 → 数仓前缀 → Schema/表前缀）</option>' +
+              '<option value="schema"' + (state.config.layer_strategy === "schema" ? " selected" : "") + '>按 Database / Schema 分层</option>' +
+              '<option value="prefix"' + (state.config.layer_strategy === "prefix" ? " selected" : "") + '>按表名前缀分层（前 2 段，如 DEP_ACCOUNT）</option>' +
+              '<option value="lineage"' + (state.config.layer_strategy === "lineage" ? " selected" : "") + '>按血缘层级分层（L0 → L1 → L2...）</option>' +
+              '<option value="dw_only"' + (state.config.layer_strategy === "dw_only" ? " selected" : "") + '>仅识别 Atlas 标签与标准数仓前缀（ODS/DIM/DWD/DWS/ADS）</option>' +
+            '</select>' +
+          '</label>' +
+          '<label class="rule-field atlas-field-wide">自定义分层规则（可选，每行一条，支持 * / % 通配符）' +
+            '<textarea id="atlas-layer-rules" rows="2" placeholder="例如：&#10;raw_*, stg_* = STG&#10;mart_db.* = MART">' + escapeHtml(state.layerRulesDraft) + '</textarea>' +
+          '</label>' +
         '</div>' +
         '<div class="atlas-check-row">' +
           '<label class="rule-checkbox"><input id="atlas-opt-lineage" type="checkbox"' + (state.config.include_lineage ? " checked" : "") + ' /><span>获取表级血缘 (Atlas Lineage)</span></label>' +
           '<label class="rule-checkbox"><input id="atlas-opt-skip-empty" type="checkbox"' + (state.config.skip_empty_tables ? " checked" : "") + ' /><span>跳过 0 字段空表</span></label>' +
         '</div>' +
-        renderProgressHtml() +
+        '<div id="atlas-progress-slot">' + renderProgressHtml() + '</div>' +
       '</div>' +
       '<div class="atlas-modal-footer">' +
         '<div class="atlas-footer-left">' +
@@ -734,6 +869,11 @@
       '</div>';
 
     bindModalEvents(modal);
+
+    var nextDbList = document.getElementById("atlas-db-list");
+    if (nextDbList) nextDbList.scrollTop = dbScrollTop;
+    var nextTblList = document.getElementById("atlas-tbl-list");
+    if (nextTblList) nextTblList.scrollTop = tblScrollTop;
 
     if (activeId) {
       var restored = document.getElementById(activeId);
@@ -809,6 +949,36 @@
         selectActiveDb(btn.getAttribute("data-select-db"));
       });
     });
+    modal.querySelectorAll("[data-load-db]").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var dbName = btn.getAttribute("data-load-db");
+        state.activeDb = dbName;
+        var entry = getDbEntry(dbName);
+        state.tableSearchDraft = entry.query || "";
+        loadTablesForDb(dbName, entry.query || "", false);
+      });
+    });
+
+    var switchTblModeBtn = document.getElementById("atlas-switch-to-tables");
+    if (switchTblModeBtn) {
+      switchTblModeBtn.addEventListener("click", function () {
+        if (state.activeDb) toggleWholeDb(state.activeDb, false);
+      });
+    }
+
+    var fetchTblsBtn = document.getElementById("atlas-btn-fetch-tbls");
+    if (fetchTblsBtn) {
+      fetchTblsBtn.addEventListener("click", function () {
+        if (state.activeDb) loadTablesForDb(state.activeDb, state.tableSearchDraft, false);
+      });
+    }
+    var fetchTblsEmptyBtn = document.getElementById("atlas-btn-fetch-tbls-empty");
+    if (fetchTblsEmptyBtn) {
+      fetchTblsEmptyBtn.addEventListener("click", function () {
+        if (state.activeDb) loadTablesForDb(state.activeDb, state.tableSearchDraft, false);
+      });
+    }
 
     var tblSearch = document.getElementById("atlas-tbl-search");
     if (tblSearch) {
@@ -879,6 +1049,15 @@
       var n = parseInt(e.target.value, 10);
       if (!isNaN(n) && n > 0) state.config.max_tables = Math.min(5000, n);
     });
+    var layerStratSel = document.getElementById("atlas-layer-strategy");
+    if (layerStratSel) layerStratSel.addEventListener("change", function (e) {
+      state.config.layer_strategy = e.target.value;
+    });
+    var layerRulesTa = document.getElementById("atlas-layer-rules");
+    if (layerRulesTa) layerRulesTa.addEventListener("input", function (e) {
+      state.layerRulesDraft = e.target.value;
+      state.config.layer_rules = parseLayerRulesText(e.target.value);
+    });
     var linCb = document.getElementById("atlas-opt-lineage");
     if (linCb) linCb.addEventListener("change", function (e) { state.config.include_lineage = e.target.checked; });
     var skipCb = document.getElementById("atlas-opt-skip-empty");
@@ -889,6 +1068,9 @@
 
     var syncBtn = document.getElementById("atlas-btn-sync");
     if (syncBtn) syncBtn.addEventListener("click", saveAndSync);
+
+    var cancelBtn = document.getElementById("atlas-btn-cancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", cancelSync);
   }
 
   function addManualDbs() {
@@ -898,8 +1080,15 @@
       if (!findKeyCI(state.config.databases, name)) state.config.databases.push(name);
     });
     state.manualDbDraft = "";
-    state.activeDb = names[names.length - 1];
-    renderModal();
+    var targetDb = names[names.length - 1];
+    state.activeDb = targetDb;
+    var entry = getDbEntry(targetDb);
+    state.tableSearchDraft = entry.query || "";
+    if (getEffectiveUrl() && !entry.loaded && !entry.loading) {
+      loadTablesForDb(targetDb, entry.query || "", false);
+    } else {
+      renderModal();
+    }
   }
 
   function addManualTables() {

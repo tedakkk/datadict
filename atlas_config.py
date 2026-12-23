@@ -16,6 +16,7 @@ DEFAULT_CONFIG_SEARCH_DIRS = (
     "/opt/cloudera",
 )
 VALID_AUTH_MODES = ("kerberos", "none")
+VALID_LAYER_STRATEGIES = ("auto", "schema", "prefix", "lineage", "dw_only")
 MAX_DETECT_FILE_BYTES = 2 * 1024 * 1024
 MAX_DETECT_DEPTH = 4
 MIN_MAX_TABLES = 1
@@ -213,6 +214,73 @@ def _parse_bool(value, default):
     return bool(value)
 
 
+def normalize_layer_rules(raw):
+    entries = []
+    if raw is None:
+        return entries
+    if isinstance(raw, str):
+        for chunk in re.split(r"[\r\n;；]+", raw):
+            line = chunk.strip()
+            if not line:
+                continue
+            m = re.match(r"^(.*?)(?:->|=|:)(.*)$", line)
+            if not m:
+                continue
+            left, right = m.group(1).strip(), m.group(2).strip()
+            if not left or not right:
+                continue
+            for pat in re.split(r"[,，]+", left):
+                p = pat.strip()
+                if p:
+                    entries.append({"pattern": p, "layer": right})
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                left = str(item.get("pattern") or "").strip()
+                right = str(item.get("layer") or "").strip()
+                if left and right:
+                    for pat in re.split(r"[,，]+", left):
+                        p = pat.strip()
+                        if p:
+                            entries.append({"pattern": p, "layer": right})
+            elif isinstance(item, str):
+                entries.extend(normalize_layer_rules(item))
+    else:
+        raise ValueError("layer_rules 格式无效")
+
+    deduped = []
+    seen = set()
+    for e in entries:
+        key = (e["pattern"].lower(), e["layer"].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(e)
+    return deduped
+
+
+def match_layer_rule(schema, table, layer_rules):
+    rules = normalize_layer_rules(layer_rules)
+    if not rules:
+        return ""
+    sc = str(schema or "")
+    tbl = str(table or "")
+    full = "{0}.{1}".format(sc, tbl)
+    for rule in rules:
+        pat = rule["pattern"]
+        compiled = compile_wildcard_patterns([pat])
+        if not compiled:
+            continue
+        has_dot, rx = compiled[0]
+        if has_dot:
+            if rx.match(full):
+                return rule["layer"]
+        else:
+            if rx.match(tbl) or rx.match(sc):
+                return rule["layer"]
+    return ""
+
+
 def normalize_config(payload):
     if payload is None:
         raw = {}
@@ -242,6 +310,13 @@ def normalize_config(payload):
         raise ValueError("max_tables 必须是整数")
     max_tables = max(MIN_MAX_TABLES, min(MAX_MAX_TABLES, max_tables))
 
+    layer_strategy = str(raw.get("layer_strategy") or "auto").strip().lower()
+    if layer_strategy not in VALID_LAYER_STRATEGIES:
+        raise ValueError(
+            "不支持的分层策略：{0}（可选：{1}）".format(layer_strategy, ", ".join(VALID_LAYER_STRATEGIES))
+        )
+    layer_rules = normalize_layer_rules(raw.get("layer_rules"))
+
     return {
         "atlas_url": atlas_url,
         "auth_mode": auth_mode,
@@ -252,6 +327,8 @@ def normalize_config(payload):
         "include_lineage": include_lineage,
         "skip_empty_tables": skip_empty_tables,
         "max_tables": max_tables,
+        "layer_strategy": layer_strategy,
+        "layer_rules": layer_rules,
     }
 
 

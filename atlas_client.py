@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import concurrent.futures
 import importlib.util
 import threading
 from collections import deque
@@ -115,6 +116,13 @@ def _extract_table_record(ent, referred_entities):
             for m in meanings:
                 if isinstance(m, dict) and _safe_str(m.get("displayText")):
                     layer = _safe_str(m.get("displayText"))
+                    break
+    if not layer:
+        labels = ent.get("labels")
+        if isinstance(labels, list):
+            for lbl in labels:
+                if isinstance(lbl, str) and lbl.strip():
+                    layer = lbl.strip()
                     break
 
     raw_cols = rel.get("columns") if isinstance(rel.get("columns"), list) else None
@@ -250,7 +258,7 @@ def extract_upstream_lineage(guid, lineage_payload):
 
 
 class AtlasClient(object):
-    def __init__(self, urls, auth_mode="kerberos", timeout=30, session_factory=None):
+    def __init__(self, urls, auth_mode="kerberos", timeout=25, lineage_timeout=8, session_factory=None):
         if isinstance(urls, str):
             parsed_urls = parse_atlas_urls(urls)
         else:
@@ -261,11 +269,27 @@ class AtlasClient(object):
         self.auth_mode = str(auth_mode or "kerberos").strip().lower()
         if self.auth_mode not in ("kerberos", "none"):
             raise ValueError("不支持的认证方式：{0}".format(self.auth_mode))
-        self.timeout = int(timeout)
+        self.timeout = float(timeout)
+        self.lineage_timeout = float(lineage_timeout)
         self._session_factory = session_factory
         self._local = threading.local()
+        self._sessions = []
+        self._sessions_lock = threading.Lock()
         self._active_lock = threading.Lock()
         self._active_url = parsed_urls[0]
+
+    def close(self):
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions = []
+        for sess in sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        self._local = threading.local()
 
     @property
     def active_url(self):
@@ -291,6 +315,8 @@ class AtlasClient(object):
         if self._session_factory is not None:
             session = self._session_factory(self.auth_mode)
             self._local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
             return session
         try:
             import requests
@@ -305,10 +331,13 @@ class AtlasClient(object):
             # Keep kwargs minimal for compatibility with older requests_kerberos releases in CML.
             session.auth = HTTPKerberosAuth(mutual_authentication=OPTIONAL)
         self._local.session = session
+        with self._sessions_lock:
+            self._sessions.append(session)
         return session
 
-    def _request_json(self, method, path, params=None, json_body=None):
+    def _request_json(self, method, path, params=None, json_body=None, timeout=None):
         session = self._get_session()
+        req_timeout = self.timeout if timeout is None else float(timeout)
         req_exc = Exception
         try:
             import requests
@@ -325,7 +354,7 @@ class AtlasClient(object):
                     url,
                     params=params,
                     json=json_body,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                     allow_redirects=True,
                 )
             except req_exc as exc:
@@ -435,7 +464,23 @@ class AtlasClient(object):
         }
         data = self._request_json("POST", "/api/atlas/v2/search/basic", json_body=body)
         entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
+        if page_offset == 0 and not q and not entities and db != db.lower():
+            retry_body = {
+                "typeName": "hive_table",
+                "excludeDeletedEntities": True,
+                "limit": page_size,
+                "offset": 0,
+                "entityFilters": {
+                    "condition": "AND",
+                    "criterion": [
+                        {"attributeName": "qualifiedName", "operator": "startsWith", "attributeValue": db.lower() + "."},
+                    ],
+                },
+            }
+            data = self._request_json("POST", "/api/atlas/v2/search/basic", json_body=retry_body)
+            entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
         approx = data.get("approximateCount") if isinstance(data, dict) else None
+        raw_count = len(entities)
         tables = []
         seen = set()
         db_lower = db.lower()
@@ -451,15 +496,16 @@ class AtlasClient(object):
             seen.add(key)
             tables.append(summary)
         tables.sort(key=lambda t: t["name"].lower())
-        has_more = len(entities) >= page_size
+        has_more = raw_count >= page_size
         if isinstance(approx, int) and approx >= 0:
-            has_more = (page_offset + len(entities)) < approx and len(entities) >= page_size
+            has_more = (page_offset + raw_count) < approx and raw_count >= page_size
         return {
             "database": db,
             "tables": tables,
             "approximate_count": approx if isinstance(approx, int) else len(tables),
             "offset": page_offset,
             "limit": page_size,
+            "raw_count": raw_count,
             "has_more": has_more,
         }
 
@@ -493,7 +539,52 @@ class AtlasClient(object):
                 return summary
         return None
 
-    def fetch_tables_bulk(self, guids, batch_size=15, progress_cb=None):
+    def _fetch_batch_with_bisect(self, chunk, cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            return [], []
+        if not chunk:
+            return [], []
+        if len(chunk) == 1:
+            gid = chunk[0]
+            try:
+                detail = self._request_json(
+                    "GET",
+                    "/api/atlas/v2/entity/guid/{0}".format(gid),
+                    params={"minExtInfo": "false", "ignoreRelationships": "false"},
+                )
+                ent = detail.get("entity") if isinstance(detail, dict) else None
+                ref_map = detail.get("referredEntities") if isinstance(detail, dict) else {}
+                rec = _extract_table_record(ent, ref_map)
+                return ([rec] if rec is not None else []), []
+            except AtlasError as single_exc:
+                return [], ["拉取实体 {0} 失败：{1}".format(gid, single_exc)]
+
+        params = [("guid", g) for g in chunk] + [
+            ("minExtInfo", "false"),
+            ("ignoreRelationships", "false"),
+        ]
+        try:
+            data = self._request_json("GET", "/api/atlas/v2/entity/bulk", params=params)
+            entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
+            ref_map = data.get("referredEntities") if isinstance(data, dict) and isinstance(data.get("referredEntities"), dict) else {}
+            recs = []
+            for ent in entities:
+                rec = _extract_table_record(ent, ref_map)
+                if rec is not None:
+                    recs.append(rec)
+            return recs, []
+        except AtlasError as batch_exc:
+            if cancel_event is not None and cancel_event.is_set():
+                return [], []
+            mid = len(chunk) // 2
+            left_recs, left_warns = self._fetch_batch_with_bisect(chunk[:mid], cancel_event=cancel_event)
+            right_recs, right_warns = self._fetch_batch_with_bisect(chunk[mid:], cancel_event=cancel_event)
+            warns = ["批量拉取 {0} 张表失败，已二分重试：{1}".format(len(chunk), batch_exc)]
+            warns.extend(left_warns)
+            warns.extend(right_warns)
+            return left_recs + right_recs, warns
+
+    def fetch_tables_bulk(self, guids, batch_size=8, max_workers=3, progress_cb=None, cancel_event=None):
         clean_guids = []
         seen = set()
         for g in guids or []:
@@ -502,44 +593,66 @@ class AtlasClient(object):
                 seen.add(gid)
                 clean_guids.append(gid)
         total = len(clean_guids)
+        if total == 0:
+            return [], []
+        size = max(1, int(batch_size))
+        workers = max(1, int(max_workers))
+        chunks = [clean_guids[start:start + size] for start in range(0, total, size)]
+
         records = []
         warnings = []
         done = 0
-        size = max(1, int(batch_size))
+        progress_lock = threading.Lock()
 
-        for start in range(0, total, size):
-            batch = clean_guids[start:start + size]
-            params = [("guid", g) for g in batch] + [
-                ("minExtInfo", "false"),
-                ("ignoreRelationships", "false"),
-            ]
-            try:
-                data = self._request_json("GET", "/api/atlas/v2/entity/bulk", params=params)
-                entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
-                ref_map = data.get("referredEntities") if isinstance(data, dict) and isinstance(data.get("referredEntities"), dict) else {}
-                for ent in entities:
-                    rec = _extract_table_record(ent, ref_map)
-                    if rec is not None:
-                        records.append(rec)
-            except AtlasError as batch_exc:
-                warnings.append("批量拉取表结构失败，已降级逐表重试：{0}".format(batch_exc))
-                for gid in batch:
-                    try:
-                        detail = self._request_json(
-                            "GET",
-                            "/api/atlas/v2/entity/guid/{0}".format(gid),
-                            params={"minExtInfo": "false", "ignoreRelationships": "false"},
-                        )
-                        ent = detail.get("entity") if isinstance(detail, dict) else None
-                        ref_map = detail.get("referredEntities") if isinstance(detail, dict) else {}
-                        rec = _extract_table_record(ent, ref_map)
-                        if rec is not None:
-                            records.append(rec)
-                    except AtlasError as single_exc:
-                        warnings.append("拉取实体 {0} 失败：{1}".format(gid, single_exc))
-            done += len(batch)
+        def _record_chunk(chunk_len, recs, warns):
+            nonlocal done
+            with progress_lock:
+                records.extend(recs)
+                warnings.extend(warns)
+                done += chunk_len
+                cur_done = done
             if progress_cb is not None:
-                progress_cb(done, total)
+                progress_cb(cur_done, total)
+
+        if workers == 1 or len(chunks) == 1:
+            for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                recs, warns = self._fetch_batch_with_bisect(chunk, cancel_event=cancel_event)
+                _record_chunk(len(chunk), recs, warns)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = {}
+                chunk_iter = iter(chunks)
+
+                def _submit_next():
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
+                    try:
+                        ch = next(chunk_iter)
+                    except StopIteration:
+                        return False
+                    fut = pool.submit(self._fetch_batch_with_bisect, ch, cancel_event)
+                    pending[fut] = len(ch)
+                    return True
+
+                for _ in range(min(workers, len(chunks))):
+                    if not _submit_next():
+                        break
+
+                while pending:
+                    done_futs, _ = concurrent.futures.wait(
+                        list(pending.keys()),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for fut in done_futs:
+                        ch_len = pending.pop(fut)
+                        try:
+                            recs, warns = fut.result()
+                        except Exception as exc:
+                            recs, warns = [], ["批量拉取分片异常：{0}".format(exc)]
+                        _record_chunk(ch_len, recs, warns)
+                        _submit_next()
 
         return records, warnings
 
@@ -551,5 +664,6 @@ class AtlasClient(object):
             "GET",
             "/api/atlas/v2/lineage/{0}".format(gid),
             params={"direction": "INPUT", "depth": 1},
+            timeout=self.lineage_timeout,
         )
         return extract_upstream_lineage(gid, data)
