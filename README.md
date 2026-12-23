@@ -77,3 +77,18 @@ DATADICT_MAX_UPLOAD_MB=100 python3 app.py
 - 自动读取 `CDSW_APP_PORT`（优先级高于 `PORT` 和 `CDSW_READONLY_PORT`），无需硬编码端口。
 - 默认绑定 `127.0.0.1`，跳过容器内可能阻塞的反向 DNS 查询（`getfqdn`），并在启动时立即刷新 stdout 日志。
 - 内置 `/healthz` 健康检查端点（同时支持 `GET` / `HEAD` 返回 `200 OK`），默认根路径 `/` 和 `/?...` 同样返回 `200 OK`。
+
+## Apache Atlas 直连同步（Kerberos SPNEGO）
+
+除 CSV 上传外，可在右上角点击 **Atlas 同步**，在界面中配置并保存 **Database / Table 白名单**，直接从 Apache Atlas REST API 拉取 `hive_table` 字段结构（含分区键、自动跳过已删除列与 0 字段空表）以及真实表级血缘（`hive_process` / `spark_process`），同步结果自动写入 `versions/` 快照并激活版本对比与 3D 血缘视图。
+
+- **依赖按需加载**：未调用 Atlas 同步时保持纯标准库零依赖启动；开启 Kerberos 直连时使用环境中的 `requests` 与 `requests_kerberos`（Cloudera CML 默认已预装）。
+- **地址自动探测**：优先读取 `DATADICT_ATLAS_URL` / `ATLAS_URL` 环境变量，其次扫描常见 Cloudera 配置目录（`/etc/hive`、`/etc/spark`、`/etc/atlas`、`/etc/hadoop`、`/opt/cloudera`）中的 `atlas.rest.address`。支持逗号分隔的 HA 地址。
+- **白名单配置持久化**：保存在 `versions/atlas_config.json`（已随 `versions/` 加入 `.gitignore`，可通过 `DATADICT_ATLAS_CONFIG_PATH` 覆盖）。支持勾选整库（可叠加表名通配符/排除规则）或展开某库精确勾选指定表。
+- **可选定时同步（CML Job）**：可复用页面保存的同一份白名单配置，通过 CML Job 定时运行：
+
+```bash
+python3 atlas_sync.py
+# 可选指定快照版本名
+python3 atlas_sync.py 2026-12-23
+```

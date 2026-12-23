@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hive Atlas · 数仓数据字典</title>
-  <link rel="stylesheet" href="style.css?v=8" />
+  <link rel="stylesheet" href="style.css?v=9" />
 </head>
 <body>
   <div class="app-shell">
@@ -36,6 +36,7 @@
 
       <div class="topbar-actions">
         <select id="version-switcher" class="version-select hidden" aria-label="切换版本" title="切换历史 CSV 快照版本"></select>
+        <button id="btn-atlas-sync" class="action-btn" title="配置 Apache Atlas 白名单并同步元数据">Atlas 同步</button>
         <label class="action-btn" title="上传本地 CSV 数据字典">
           <input id="csv-upload" type="file" accept=".csv,text/csv" hidden />
           <span>导入 CSV</span>
@@ -135,6 +136,10 @@
       </div>
       <div id="drawer-columns" class="drawer-columns"></div>
     </aside>
+
+    <!-- Apache Atlas 同步与白名单配置弹窗 -->
+    <div id="atlas-modal-backdrop" class="modal-backdrop hidden"></div>
+    <section id="atlas-modal" class="atlas-modal hidden" role="dialog" aria-modal="true" aria-labelledby="atlas-modal-title"></section>
   </div>
 
   <script src="utils.js?v=1"></script>
@@ -144,6 +149,7 @@
   <script src="label_stats.js?v=3"></script>
   <script src="analytics.js?v=6"></script>
   <script src="versions.js?v=5"></script>
-  <script src="app.js?v=7"></script>
+  <script src="atlas_sync.js?v=1"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>

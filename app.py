@@ -6,6 +6,9 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import TCPServer, ThreadingMixIn
 from urllib.parse import parse_qs, unquote, urlparse
 
+from atlas_client import AtlasClient, AtlasError, check_atlas_dependencies
+from atlas_config import AtlasConfigStore, detect_atlas_url
+from atlas_sync import AtlasSyncManager
 from filter_store import FilterRuleStore
 from parser import (
     CANONICAL_KEYS,
@@ -37,6 +40,7 @@ STATIC_FILES = frozenset([
     "label_stats.js",
     "analytics.js",
     "versions.js",
+    "atlas_sync.js",
     "app.js",
 ])
 ALLOWED_DOC_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".svg")
@@ -65,6 +69,29 @@ VERSIONS_DIR = os.environ.get("DATADICT_VERSIONS_DIR") or os.path.join(BASE_DIR,
 VERSION_STORE = VersionStore(VERSIONS_DIR, parse_csv_text)
 RULES_PATH = os.environ.get("DATADICT_RULES_PATH") or os.path.join(VERSIONS_DIR, "filter_rules.json")
 FILTER_STORE = FilterRuleStore(RULES_PATH)
+ATLAS_CONFIG_PATH = os.environ.get("DATADICT_ATLAS_CONFIG_PATH") or os.path.join(VERSIONS_DIR, "atlas_config.json")
+ATLAS_CONFIG_STORE = AtlasConfigStore(ATLAS_CONFIG_PATH)
+ATLAS_CLIENT_FACTORY = None
+
+
+def _make_atlas_client(atlas_url=None, auth_mode=None):
+    saved = ATLAS_CONFIG_STORE.get_config()
+    raw_url = str(atlas_url or "").strip() or saved.get("atlas_url") or detect_atlas_url()
+    if not raw_url:
+        raise ValueError("请先配置 Apache Atlas URL")
+    mode = str(auth_mode or "").strip().lower() or saved.get("auth_mode") or "kerberos"
+    if ATLAS_CLIENT_FACTORY is not None:
+        return ATLAS_CLIENT_FACTORY(raw_url, mode)
+    return AtlasClient(raw_url, auth_mode=mode)
+
+
+ATLAS_SYNC_MANAGER = AtlasSyncManager(
+    ATLAS_CONFIG_STORE,
+    VERSION_STORE,
+    client_factory=lambda url, mode: (
+        ATLAS_CLIENT_FACTORY(url, mode) if ATLAS_CLIENT_FACTORY is not None else AtlasClient(url, auth_mode=mode)
+    ),
+)
 
 
 def get_current_payload(version_id=None):
@@ -199,6 +226,54 @@ class DataDictHandler(SimpleHTTPRequestHandler):
         if route == "/api/filter-rules":
             self._send_json(200, FILTER_STORE.list_rules())
             return
+        if route == "/api/atlas/config":
+            self._send_json(200, {
+                "config": ATLAS_CONFIG_STORE.get_config(),
+                "detected_url": detect_atlas_url(),
+                "dependencies": check_atlas_dependencies(),
+                "sync_status": ATLAS_SYNC_MANAGER.get_status(),
+            })
+            return
+        if route == "/api/atlas/databases":
+            raw_url = (query.get("atlas_url") or [None])[0]
+            auth_mode = (query.get("auth_mode") or [None])[0]
+            try:
+                client = _make_atlas_client(atlas_url=raw_url, auth_mode=auth_mode)
+                dbs = client.list_databases()
+                self._send_json(200, {"active_url": client.active_url, "databases": dbs})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except AtlasError as exc:
+                self._send_json(502, {"error": str(exc)})
+            return
+        if route == "/api/atlas/tables":
+            db_name = (query.get("db") or [""])[0].strip()
+            if not db_name:
+                self._send_json(400, {"error": "请提供 db 参数"})
+                return
+            search_q = (query.get("q") or [""])[0]
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+                offset = int((query.get("offset") or ["0"])[0])
+            except ValueError:
+                self._send_json(400, {"error": "limit 和 offset 必须是整数"})
+                return
+            limit = max(1, min(500, limit))
+            offset = max(0, offset)
+            raw_url = (query.get("atlas_url") or [None])[0]
+            auth_mode = (query.get("auth_mode") or [None])[0]
+            try:
+                client = _make_atlas_client(atlas_url=raw_url, auth_mode=auth_mode)
+                res = client.list_tables(db_name, query=search_q, limit=limit, offset=offset)
+                self._send_json(200, res)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except AtlasError as exc:
+                self._send_json(502, {"error": str(exc)})
+            return
+        if route == "/api/atlas/sync/status":
+            self._send_json(200, ATLAS_SYNC_MANAGER.get_status())
+            return
         if route == "/api/versions":
             active, summaries = VERSION_STORE.list_summaries()
             self._send_json(200, {"active_version": active, "versions": summaries})
@@ -265,6 +340,68 @@ class DataDictHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, FILTER_STORE.save_rule(body))
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+            return
+        if route == "/api/atlas/config":
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
+            try:
+                saved = ATLAS_CONFIG_STORE.save_config(body)
+                self._send_json(200, {"config": saved})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+        if route == "/api/atlas/test":
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
+            try:
+                client = _make_atlas_client(atlas_url=body.get("atlas_url"), auth_mode=body.get("auth_mode"))
+                dbs = client.list_databases()
+                self._send_json(200, {
+                    "ok": True,
+                    "active_url": client.active_url,
+                    "databases": dbs,
+                    "database_count": len(dbs),
+                })
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except AtlasError as exc:
+                self._send_json(502, {"error": str(exc)})
+            return
+        if route == "/api/atlas/sync":
+            body, err_status, err_msg = self._read_json_body()
+            if err_status is not None:
+                self._send_json(err_status, {"error": err_msg})
+                return
+            config_keys = (
+                "atlas_url", "auth_mode", "databases", "tables",
+                "table_include_patterns", "table_exclude_patterns",
+                "include_lineage", "skip_empty_tables", "max_tables",
+            )
+            override_cfg = None
+            if isinstance(body.get("config"), dict):
+                override_cfg = body["config"]
+            elif any(k in body for k in config_keys):
+                override_cfg = {k: body[k] for k in config_keys if k in body}
+            save_flag = body.get("save_config", True)
+            try:
+                if override_cfg is not None and save_flag:
+                    merged = ATLAS_CONFIG_STORE.get_config()
+                    merged.update(override_cfg)
+                    saved = ATLAS_CONFIG_STORE.save_config(merged)
+                    override_cfg = saved
+                status = ATLAS_SYNC_MANAGER.start_sync(
+                    override_config=override_cfg,
+                    version_label=body.get("version"),
+                )
+                self._send_json(202, status)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(409, {"error": str(exc)})
             return
         if route == "/api/filter-rules/select":
             body, err_status, err_msg = self._read_json_body()

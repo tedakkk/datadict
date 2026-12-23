@@ -349,7 +349,10 @@
     var tag = active && active.tagName ? active.tagName.toUpperCase() : "";
     var isEditing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (active && active.isContentEditable);
     if (e.key === "/" && !isEditing) { e.preventDefault(); searchInput.focus(); }
-    if (e.key === "Escape") closeDrawer();
+    if (e.key === "Escape") {
+      if (window.AtlasSyncUI && AtlasSyncUI.isOpen()) AtlasSyncUI.close();
+      else closeDrawer();
+    }
   });
 
   Promise.all([
@@ -367,4 +370,17 @@
     }
     hydrate(metaRes.data);
   });
+
+  if (window.AtlasSyncUI) {
+    AtlasSyncUI.init({
+      onSynced: function () {
+        fetchJson("/api/meta").then(function (res) {
+          if (res.ok) {
+            closeDrawer();
+            hydrate(res.data);
+          }
+        });
+      }
+    });
+  }
 })();
