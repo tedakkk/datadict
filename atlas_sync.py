@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from atlas_client import AtlasClient, AtlasError
+from atlas_client import AtlasClient, AtlasError, _wait_backoff
 from atlas_config import (
     AtlasConfigStore,
     detect_atlas_url,
@@ -31,10 +31,15 @@ CSV_FIELDNAMES = (
     "upstream",
 )
 SPECIFIC_TABLE_DIRECT_THRESHOLD = 15
-BULK_BATCH_SIZE = 8
-BULK_MAX_WORKERS = 3
-LINEAGE_MAX_WORKERS = 3
-LINEAGE_TIMEOUT_SEC = 8
+BULK_BATCH_SIZE = 3
+BULK_MAX_WORKERS = 1
+BULK_TIMEOUT_SEC = 60
+BULK_RETRY_DELAY_SEC = 2.5
+BULK_REQUEST_INTERVAL_SEC = 0.3
+PHASE_COOLDOWN_SEC = 1.0
+LINEAGE_MAX_WORKERS = 1
+LINEAGE_TIMEOUT_SEC = 15
+LINEAGE_REQUEST_INTERVAL_SEC = 0.2
 LINEAGE_MAX_CONSECUTIVE_FAILURES = 10
 MAX_SCAN_OFFSET = 20000
 MAX_LINEAGE_LEVEL = 10
@@ -388,7 +393,14 @@ def resolve_whitelist_tables(client, config, progress_cb=None, cancel_event=None
 
 
 def _default_client_factory(atlas_url, auth_mode):
-    return AtlasClient(atlas_url, auth_mode=auth_mode, lineage_timeout=LINEAGE_TIMEOUT_SEC)
+    return AtlasClient(
+        atlas_url,
+        auth_mode=auth_mode,
+        timeout=BULK_TIMEOUT_SEC,
+        lineage_timeout=LINEAGE_TIMEOUT_SEC,
+        retry_delay_sec=BULK_RETRY_DELAY_SEC,
+        request_interval_sec=BULK_REQUEST_INTERVAL_SEC,
+    )
 
 
 class AtlasSyncManager(object):
@@ -399,12 +411,16 @@ class AtlasSyncManager(object):
         client_factory=None,
         lineage_timeout=LINEAGE_TIMEOUT_SEC,
         lineage_max_consecutive_failures=LINEAGE_MAX_CONSECUTIVE_FAILURES,
+        phase_cooldown_sec=PHASE_COOLDOWN_SEC,
+        lineage_interval_sec=LINEAGE_REQUEST_INTERVAL_SEC,
     ):
         self.config_store = config_store
         self.version_store = version_store
         self.client_factory = client_factory or _default_client_factory
         self.lineage_timeout = float(lineage_timeout)
         self.lineage_max_consecutive_failures = max(1, int(lineage_max_consecutive_failures))
+        self.phase_cooldown_sec = max(0.0, float(phase_cooldown_sec))
+        self.lineage_interval_sec = max(0.0, float(lineage_interval_sec))
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._run_start_mono = None
@@ -541,7 +557,7 @@ class AtlasSyncManager(object):
                 phase="fetching_columns",
                 current=0,
                 total=len(guids),
-                message="正在并发批量拉取 {0} 张表的字段结构...".format(len(guids)),
+                message="正在分批拉取 {0} 张表的字段结构...".format(len(guids)),
             )
             records, bulk_warnings = client.fetch_tables_bulk(
                 guids,
@@ -557,6 +573,10 @@ class AtlasSyncManager(object):
             )
             self._check_cancelled()
             warnings.extend(bulk_warnings)
+            if not records:
+                reason = bulk_warnings[0] if bulk_warnings else "请检查 Atlas 服务状态"
+                raise AtlasError("未能从 Atlas 拉取到任何表结构：{0}".format(reason))
+            failed_table_count = max(0, len(set(guids)) - len(records)) if bulk_warnings else 0
 
             # Phase 3: fetch lineage with bounded submission + consecutive failure circuit breaker
             lineage_by_guid = {}
@@ -570,6 +590,16 @@ class AtlasSyncManager(object):
                 done_lin = 0
                 consecutive_failures = 0
                 circuit_open = False
+                if self.phase_cooldown_sec > 0:
+                    self._update_status(
+                        phase="fetching_lineage",
+                        current=0,
+                        total=total_lin,
+                        skipped_lineage_count=0,
+                        message="字段拉取完成，短暂冷却后开始拉取血缘...",
+                    )
+                    _wait_backoff(self.phase_cooldown_sec, self._cancel_event)
+                    self._check_cancelled()
                 self._update_status(
                     phase="fetching_lineage",
                     current=0,
@@ -627,6 +657,17 @@ class AtlasSyncManager(object):
                                 skipped_lineage_count=skipped_lineage_count,
                                 message="正在拉取表级血缘 ({0}/{1})...".format(done_lin, total_lin),
                             )
+                            if (
+                                done_lin < total_lin
+                                and not circuit_open
+                                and not self._cancel_event.is_set()
+                                and self.lineage_interval_sec > 0
+                            ):
+                                _wait_backoff(self.lineage_interval_sec, self._cancel_event)
+                            if self._cancel_event.is_set():
+                                for fut in list(pending.keys()):
+                                    fut.cancel()
+                                raise SyncCancelledError("同步已取消")
                             _submit_next()
 
                         if self._cancel_event.is_set():
@@ -680,20 +721,24 @@ class AtlasSyncManager(object):
                 "table_count": stats["table_count"],
                 "column_count": stats["column_count"],
                 "skipped_empty_tables": stats["skipped_empty_tables"],
+                "failed_table_count": failed_table_count,
                 "skipped_lineage_count": skipped_lineage_count,
                 "lineage_tables_count": stats["lineage_tables_count"],
                 "lineage_edge_count": lineage_edge_count,
                 "warnings": warnings[:50],
                 "duration_sec": duration_sec,
             }
+            done_message = "同步完成：{0} 张表，{1} 个字段，{2} 条血缘".format(
+                stats["table_count"], stats["column_count"], lineage_edge_count
+            )
+            if failed_table_count > 0:
+                done_message += "（另有 {0} 张表拉取失败，请查看提醒）".format(failed_table_count)
             self._update_status(
                 state="succeeded",
                 phase="done",
                 elapsed_sec=duration_sec,
                 skipped_lineage_count=skipped_lineage_count,
-                message="同步完成：{0} 张表，{1} 个字段，{2} 条血缘".format(
-                    stats["table_count"], stats["column_count"], lineage_edge_count
-                ),
+                message=done_message,
                 finished_at=utc_now_iso(),
                 result=result,
                 error=None,

@@ -2,6 +2,7 @@
 import concurrent.futures
 import importlib.util
 import threading
+import time
 from collections import deque
 
 from atlas_config import parse_atlas_urls
@@ -11,9 +12,80 @@ MAX_LINEAGE_DEPTH = 4
 
 
 class AtlasError(RuntimeError):
-    def __init__(self, message, status_code=None):
+    def __init__(self, message, status_code=None, error_kind="unknown"):
         super(AtlasError, self).__init__(message)
         self.status_code = status_code
+        self.error_kind = error_kind
+
+
+def _classify_request_exception(exc):
+    req_excs = None
+    try:
+        import requests
+        req_excs = requests.exceptions
+    except ImportError:
+        pass
+    msg = str(exc or "").lower()
+    # Check ReadTimeout before ConnectTimeout/ConnectionError because ConnectTimeout inherits both.
+    if (req_excs is not None and isinstance(exc, req_excs.ReadTimeout)) or "read timed out" in msg:
+        return "read_timeout"
+    if (req_excs is not None and isinstance(exc, req_excs.ConnectTimeout)) or "connect timeout" in msg:
+        return "unreachable"
+    unreachable_tokens = (
+        "connection refused",
+        "errno 111",
+        "failed to establish a new connection",
+        "newconnectionerror",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "no route to host",
+    )
+    if any(tok in msg for tok in unreachable_tokens):
+        return "unreachable"
+    reset_tokens = (
+        "remotedisconnected",
+        "remote end closed connection",
+        "connection aborted",
+        "connection reset",
+        "broken pipe",
+    )
+    if any(tok in msg for tok in reset_tokens):
+        return "connection_reset"
+    if req_excs is not None and isinstance(exc, req_excs.ConnectionError):
+        return "unreachable"
+    if req_excs is not None and isinstance(exc, req_excs.Timeout):
+        return "read_timeout"
+    return "network"
+
+
+def _is_stopped(cancel_event=None, abort_event=None):
+    return (
+        (cancel_event is not None and cancel_event.is_set())
+        or (abort_event is not None and abort_event.is_set())
+    )
+
+
+def _wait_backoff(delay, cancel_event=None, abort_event=None):
+    remaining = max(0.0, float(delay or 0.0))
+    if remaining <= 0.0:
+        return _is_stopped(cancel_event, abort_event)
+    while remaining > 0.0:
+        if _is_stopped(cancel_event, abort_event):
+            return True
+        step = min(0.1, remaining)
+        if cancel_event is not None:
+            cancel_event.wait(step)
+        elif abort_event is not None:
+            abort_event.wait(step)
+        else:
+            time.sleep(step)
+        remaining -= step
+    return _is_stopped(cancel_event, abort_event)
+
+
+def _empty_batch_meta():
+    return {"throttled_size": None, "unreachable_err": None, "network_failed": False}
 
 
 def check_atlas_dependencies():
@@ -258,7 +330,16 @@ def extract_upstream_lineage(guid, lineage_payload):
 
 
 class AtlasClient(object):
-    def __init__(self, urls, auth_mode="kerberos", timeout=25, lineage_timeout=8, session_factory=None):
+    def __init__(
+        self,
+        urls,
+        auth_mode="kerberos",
+        timeout=60,
+        lineage_timeout=15,
+        session_factory=None,
+        retry_delay_sec=2.5,
+        request_interval_sec=0.0,
+    ):
         if isinstance(urls, str):
             parsed_urls = parse_atlas_urls(urls)
         else:
@@ -271,6 +352,8 @@ class AtlasClient(object):
             raise ValueError("不支持的认证方式：{0}".format(self.auth_mode))
         self.timeout = float(timeout)
         self.lineage_timeout = float(lineage_timeout)
+        self.retry_delay_sec = max(0.0, float(retry_delay_sec))
+        self.request_interval_sec = max(0.0, float(request_interval_sec))
         self._session_factory = session_factory
         self._local = threading.local()
         self._sessions = []
@@ -337,7 +420,8 @@ class AtlasClient(object):
 
     def _request_json(self, method, path, params=None, json_body=None, timeout=None):
         session = self._get_session()
-        req_timeout = self.timeout if timeout is None else float(timeout)
+        read_timeout = self.timeout if timeout is None else float(timeout)
+        connect_timeout = min(10.0, read_timeout)
         req_exc = Exception
         try:
             import requests
@@ -354,17 +438,20 @@ class AtlasClient(object):
                     url,
                     params=params,
                     json=json_body,
-                    timeout=req_timeout,
+                    timeout=(connect_timeout, read_timeout),
                     allow_redirects=True,
                 )
             except req_exc as exc:
-                last_err = AtlasError("连接 Atlas ({0}) 失败：{1}".format(base_url, exc))
+                kind = _classify_request_exception(exc)
+                last_err = AtlasError("连接 Atlas ({0}) 失败：{1}".format(base_url, exc), error_kind=kind)
                 continue
 
             if resp.status_code in FAILOVER_STATUS_CODES:
+                kind = "read_timeout" if resp.status_code == 504 else "unreachable"
                 last_err = AtlasError(
                     "Atlas ({0}) 暂不可用 (HTTP {1})".format(base_url, resp.status_code),
                     status_code=resp.status_code,
+                    error_kind=kind,
                 )
                 continue
 
@@ -374,16 +461,19 @@ class AtlasClient(object):
                 raise AtlasError(
                     "Atlas 认证失败 (401)：Kerberos 票据可能已过期，请在 CML 中检查 klist / 重新 kinit",
                     status_code=401,
+                    error_kind="auth",
                 )
             if resp.status_code == 403:
                 raise AtlasError(
                     "Atlas 权限不足 (403)：请检查 Apache Ranger 中的 Atlas 实体读取权限",
                     status_code=403,
+                    error_kind="auth",
                 )
             if resp.status_code >= 400:
                 raise AtlasError(
                     "Atlas 请求失败 ({0})：{1}".format(resp.status_code, _extract_error_message(resp)),
                     status_code=resp.status_code,
+                    error_kind="http",
                 )
             try:
                 return resp.json()
@@ -539,52 +629,128 @@ class AtlasClient(object):
                 return summary
         return None
 
-    def _fetch_batch_with_bisect(self, chunk, cancel_event=None):
-        if cancel_event is not None and cancel_event.is_set():
-            return [], []
-        if not chunk:
-            return [], []
+    def _request_entity_chunk(self, chunk):
         if len(chunk) == 1:
             gid = chunk[0]
-            try:
-                detail = self._request_json(
-                    "GET",
-                    "/api/atlas/v2/entity/guid/{0}".format(gid),
-                    params={"minExtInfo": "false", "ignoreRelationships": "false"},
-                )
-                ent = detail.get("entity") if isinstance(detail, dict) else None
-                ref_map = detail.get("referredEntities") if isinstance(detail, dict) else {}
-                rec = _extract_table_record(ent, ref_map)
-                return ([rec] if rec is not None else []), []
-            except AtlasError as single_exc:
-                return [], ["拉取实体 {0} 失败：{1}".format(gid, single_exc)]
+            detail = self._request_json(
+                "GET",
+                "/api/atlas/v2/entity/guid/{0}".format(gid),
+                params={"minExtInfo": "false", "ignoreRelationships": "false"},
+            )
+            ent = detail.get("entity") if isinstance(detail, dict) else None
+            ref_map = detail.get("referredEntities") if isinstance(detail, dict) else {}
+            rec = _extract_table_record(ent, ref_map)
+            return [rec] if rec is not None else []
 
         params = [("guid", g) for g in chunk] + [
             ("minExtInfo", "false"),
             ("ignoreRelationships", "false"),
         ]
+        data = self._request_json("GET", "/api/atlas/v2/entity/bulk", params=params)
+        entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
+        ref_map = data.get("referredEntities") if isinstance(data, dict) and isinstance(data.get("referredEntities"), dict) else {}
+        recs = []
+        for ent in entities:
+            rec = _extract_table_record(ent, ref_map)
+            if rec is not None:
+                recs.append(rec)
+        return recs
+
+    def _fetch_batch_internal(self, chunk, cancel_event=None, abort_event=None):
+        if _is_stopped(cancel_event, abort_event) or not chunk:
+            return [], [], _empty_batch_meta()
         try:
-            data = self._request_json("GET", "/api/atlas/v2/entity/bulk", params=params)
-            entities = data.get("entities") if isinstance(data, dict) and isinstance(data.get("entities"), list) else []
-            ref_map = data.get("referredEntities") if isinstance(data, dict) and isinstance(data.get("referredEntities"), dict) else {}
-            recs = []
-            for ent in entities:
-                rec = _extract_table_record(ent, ref_map)
-                if rec is not None:
-                    recs.append(rec)
-            return recs, []
-        except AtlasError as batch_exc:
-            if cancel_event is not None and cancel_event.is_set():
-                return [], []
+            recs = self._request_entity_chunk(chunk)
+            return recs, [], _empty_batch_meta()
+        except AtlasError as exc:
+            if _is_stopped(cancel_event, abort_event):
+                return [], [], _empty_batch_meta()
+            if exc.error_kind == "auth":
+                raise exc
+            if exc.error_kind in ("unreachable", "connection_reset"):
+                if _wait_backoff(self.retry_delay_sec, cancel_event, abort_event):
+                    return [], [], _empty_batch_meta()
+                try:
+                    recs = self._request_entity_chunk(chunk)
+                    return recs, [], _empty_batch_meta()
+                except AtlasError as retry_exc:
+                    if _is_stopped(cancel_event, abort_event):
+                        return [], [], _empty_batch_meta()
+                    if retry_exc.error_kind == "auth":
+                        raise retry_exc
+                    if retry_exc.error_kind == "unreachable":
+                        if len(chunk) == 1:
+                            warn = "拉取实体 {0} 失败：{1}".format(chunk[0], retry_exc)
+                        else:
+                            warn = "批量拉取 {0} 张表失败（Atlas 不可达，跳过二分）：{1}".format(len(chunk), retry_exc)
+                        return [], [warn], {
+                            "throttled_size": None,
+                            "unreachable_err": retry_exc,
+                            "network_failed": True,
+                        }
+                    exc = retry_exc
+
+            if len(chunk) == 1:
+                return [], ["拉取实体 {0} 失败：{1}".format(chunk[0], exc)], {
+                    "throttled_size": 1 if exc.error_kind in ("read_timeout", "connection_reset") else None,
+                    "unreachable_err": None,
+                    "network_failed": exc.error_kind in ("read_timeout", "connection_reset", "network"),
+                }
+
+            if exc.error_kind in ("read_timeout", "connection_reset", "network"):
+                if _wait_backoff(self.retry_delay_sec, cancel_event, abort_event):
+                    return [], [], _empty_batch_meta()
+
             mid = len(chunk) // 2
-            left_recs, left_warns = self._fetch_batch_with_bisect(chunk[:mid], cancel_event=cancel_event)
-            right_recs, right_warns = self._fetch_batch_with_bisect(chunk[mid:], cancel_event=cancel_event)
-            warns = ["批量拉取 {0} 张表失败，已二分重试：{1}".format(len(chunk), batch_exc)]
+            left_recs, left_warns, left_meta = self._fetch_batch_internal(
+                chunk[:mid], cancel_event=cancel_event, abort_event=abort_event
+            )
+            if left_meta["unreachable_err"] is not None or _is_stopped(cancel_event, abort_event):
+                right_recs, right_warns, right_meta = [], [], _empty_batch_meta()
+            else:
+                right_recs, right_warns, right_meta = self._fetch_batch_internal(
+                    chunk[mid:], cancel_event=cancel_event, abort_event=abort_event
+                )
+
+            throttled_candidates = [
+                v for v in (
+                    max(1, mid) if exc.error_kind in ("read_timeout", "connection_reset") else None,
+                    left_meta["throttled_size"],
+                    right_meta["throttled_size"],
+                )
+                if v is not None
+            ]
+            throttled = min(throttled_candidates) if throttled_candidates else None
+            unreach_err = left_meta["unreachable_err"] or right_meta["unreachable_err"]
+            combined_recs = left_recs + right_recs
+            network_failed = (len(combined_recs) == 0) and (
+                exc.error_kind in ("read_timeout", "connection_reset", "network")
+                or left_meta["network_failed"]
+                or right_meta["network_failed"]
+            )
+            warns = ["批量拉取 {0} 张表失败，已二分重试：{1}".format(len(chunk), exc)]
             warns.extend(left_warns)
             warns.extend(right_warns)
-            return left_recs + right_recs, warns
+            return combined_recs, warns, {
+                "throttled_size": throttled,
+                "unreachable_err": unreach_err,
+                "network_failed": network_failed,
+            }
 
-    def fetch_tables_bulk(self, guids, batch_size=8, max_workers=3, progress_cb=None, cancel_event=None):
+    def _fetch_batch_with_bisect(self, chunk, cancel_event=None):
+        recs, warns, _ = self._fetch_batch_internal(chunk, cancel_event=cancel_event)
+        return recs, warns
+
+    def fetch_tables_bulk(
+        self,
+        guids,
+        batch_size=3,
+        max_workers=1,
+        progress_cb=None,
+        cancel_event=None,
+        max_consecutive_unreachable=2,
+        max_consecutive_network_failures=6,
+    ):
         clean_guids = []
         seen = set()
         for g in guids or []:
@@ -597,48 +763,99 @@ class AtlasClient(object):
             return [], []
         size = max(1, int(batch_size))
         workers = max(1, int(max_workers))
-        chunks = [clean_guids[start:start + size] for start in range(0, total, size)]
+        max_unreach = max(1, int(max_consecutive_unreachable))
+        max_net_fail = max(1, int(max_consecutive_network_failures))
+
+        cursor = 0
+        current_batch_size = size
+        active_workers = workers
+        consecutive_unreachable = 0
+        consecutive_network_failures = 0
+        abort_event = threading.Event()
+        abort_err = None
+        auth_err = None
 
         records = []
         warnings = []
         done = 0
         progress_lock = threading.Lock()
 
-        def _record_chunk(chunk_len, recs, warns):
-            nonlocal done
+        def _handle_outcome(chunk_len, recs, warns, meta):
+            nonlocal done, current_batch_size, active_workers
+            nonlocal consecutive_unreachable, consecutive_network_failures, abort_err
             with progress_lock:
                 records.extend(recs)
                 warnings.extend(warns)
                 done += chunk_len
                 cur_done = done
-            if progress_cb is not None:
+            if meta.get("throttled_size") is not None:
+                current_batch_size = max(1, min(current_batch_size, int(meta["throttled_size"])))
+                active_workers = 1
+            if meta.get("unreachable_err") is not None:
+                active_workers = 1
+                consecutive_unreachable += 1
+                consecutive_network_failures += 1
+                if consecutive_unreachable >= max_unreach:
+                    if abort_err is None:
+                        abort_err = meta["unreachable_err"]
+                    abort_event.set()
+            elif meta.get("network_failed"):
+                consecutive_unreachable = 0
+                consecutive_network_failures += 1
+                if consecutive_network_failures >= max_net_fail:
+                    if abort_err is None:
+                        abort_err = AtlasError(
+                            warns[-1] if warns else "Atlas 连续请求超时/失败",
+                            error_kind="read_timeout",
+                        )
+                    abort_event.set()
+            else:
+                consecutive_unreachable = 0
+                if recs or not warns:
+                    consecutive_network_failures = 0
+            if progress_cb is not None and not _is_stopped(cancel_event, abort_event):
                 progress_cb(cur_done, total)
 
-        if workers == 1 or len(chunks) == 1:
-            for chunk in chunks:
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                recs, warns = self._fetch_batch_with_bisect(chunk, cancel_event=cancel_event)
-                _record_chunk(len(chunk), recs, warns)
+        if workers == 1 or total <= size:
+            while cursor < total and not _is_stopped(cancel_event, abort_event):
+                if done > 0 and self.request_interval_sec > 0:
+                    if _wait_backoff(self.request_interval_sec, cancel_event, abort_event):
+                        break
+                chunk = clean_guids[cursor:cursor + current_batch_size]
+                cursor += len(chunk)
+                try:
+                    recs, warns, meta = self._fetch_batch_internal(
+                        chunk, cancel_event=cancel_event, abort_event=abort_event
+                    )
+                except AtlasError as exc:
+                    if exc.error_kind == "auth":
+                        if auth_err is None:
+                            auth_err = exc
+                        abort_event.set()
+                        break
+                    recs, warns, meta = [], ["批量拉取分片异常：{0}".format(exc)], _empty_batch_meta()
+                _handle_outcome(len(chunk), recs, warns, meta)
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 pending = {}
-                chunk_iter = iter(chunks)
 
                 def _submit_next():
-                    if cancel_event is not None and cancel_event.is_set():
+                    nonlocal cursor
+                    if _is_stopped(cancel_event, abort_event):
                         return False
-                    try:
-                        ch = next(chunk_iter)
-                    except StopIteration:
+                    if len(pending) >= active_workers or cursor >= total:
                         return False
-                    fut = pool.submit(self._fetch_batch_with_bisect, ch, cancel_event)
-                    pending[fut] = len(ch)
+                    if done > 0 and self.request_interval_sec > 0:
+                        if _wait_backoff(self.request_interval_sec, cancel_event, abort_event):
+                            return False
+                    chunk = clean_guids[cursor:cursor + current_batch_size]
+                    cursor += len(chunk)
+                    fut = pool.submit(self._fetch_batch_internal, chunk, cancel_event, abort_event)
+                    pending[fut] = len(chunk)
                     return True
 
-                for _ in range(min(workers, len(chunks))):
-                    if not _submit_next():
-                        break
+                while _submit_next():
+                    pass
 
                 while pending:
                     done_futs, _ = concurrent.futures.wait(
@@ -648,12 +865,32 @@ class AtlasClient(object):
                     for fut in done_futs:
                         ch_len = pending.pop(fut)
                         try:
-                            recs, warns = fut.result()
+                            recs, warns, meta = fut.result()
+                        except AtlasError as exc:
+                            if exc.error_kind == "auth":
+                                if auth_err is None:
+                                    auth_err = exc
+                                abort_event.set()
+                                continue
+                            recs, warns, meta = [], ["批量拉取分片异常：{0}".format(exc)], _empty_batch_meta()
                         except Exception as exc:
-                            recs, warns = [], ["批量拉取分片异常：{0}".format(exc)]
-                        _record_chunk(ch_len, recs, warns)
-                        _submit_next()
+                            recs, warns, meta = [], ["批量拉取分片异常：{0}".format(exc)], _empty_batch_meta()
+                        _handle_outcome(ch_len, recs, warns, meta)
+                    while _submit_next():
+                        pass
 
+        if cancel_event is not None and cancel_event.is_set():
+            return records, warnings
+        if auth_err is not None:
+            raise auth_err
+        if abort_err is not None:
+            raise AtlasError(
+                "Atlas 服务连接中断，已拉取 {0}/{1} 张表，剩余 {2} 张未拉取（已停止重试以保护版本库）：{3}".format(
+                    len(records), total, max(0, total - len(records)), abort_err
+                ),
+                status_code=getattr(abort_err, "status_code", None),
+                error_kind=getattr(abort_err, "error_kind", "unreachable"),
+            )
         return records, warnings
 
     def fetch_table_lineage(self, guid):

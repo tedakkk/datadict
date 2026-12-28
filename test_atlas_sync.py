@@ -13,7 +13,14 @@ from urllib.parse import parse_qs, urlparse
 
 import app as datadict_app
 import parser as dd_parser
-from atlas_client import AtlasClient, AtlasError, _extract_table_record, extract_upstream_lineage, parse_qualified_name
+from atlas_client import (
+    AtlasClient,
+    AtlasError,
+    _classify_request_exception,
+    _extract_table_record,
+    extract_upstream_lineage,
+    parse_qualified_name,
+)
 from atlas_config import (
     AtlasConfigStore,
     detect_atlas_url,
@@ -23,7 +30,16 @@ from atlas_config import (
     normalize_layer_rules,
     parse_atlas_urls,
 )
-from atlas_sync import AtlasSyncManager, assign_table_layers, resolve_whitelist_tables, rows_to_csv_text
+from atlas_sync import (
+    BULK_BATCH_SIZE,
+    BULK_MAX_WORKERS,
+    LINEAGE_MAX_WORKERS,
+    AtlasSyncManager,
+    _default_client_factory,
+    assign_table_layers,
+    resolve_whitelist_tables,
+    rows_to_csv_text,
+)
 from version_store import VersionStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -815,11 +831,260 @@ def test_layer_strategies_and_atlas_labels():
     assert [l["id"] for l in parsed_lin["layers"]] == ["L2", "L1", "L0"], parsed_lin["layers"]
 
 
+def test_bulk_resilience_and_circuit_breaker():
+    import requests
+
+    # 1. Error classification (ReadTimeout checked before ConnectTimeout/ConnectionError)
+    assert _classify_request_exception(requests.exceptions.ReadTimeout("Read timed out.")) == "read_timeout"
+    assert _classify_request_exception(requests.exceptions.ConnectTimeout("Connect timed out.")) == "unreachable"
+    assert _classify_request_exception(requests.exceptions.ConnectionError("[Errno 111] Connection refused")) == "unreachable"
+    assert _classify_request_exception(
+        requests.exceptions.ConnectionError("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))")
+    ) == "connection_reset"
+    assert _classify_request_exception(requests.exceptions.RequestException("unexpected socket error")) == "network"
+
+    def _make_entity(gid):
+        return {
+            "guid": gid,
+            "status": "ACTIVE",
+            "attributes": {"name": gid, "qualifiedName": "dwd_mart." + gid + "@cm"},
+            "relationshipAttributes": {
+                "columns": [{"guid": "c-" + gid, "entityStatus": "ACTIVE", "relationshipStatus": "ACTIVE"}],
+                "partitionKeys": [],
+            },
+        }
+
+    def _make_col_ref(gid):
+        return {
+            "c-" + gid: {
+                "guid": "c-" + gid,
+                "status": "ACTIVE",
+                "attributes": {"name": "id", "type": "string", "comment": "", "position": 0},
+            }
+        }
+
+    # 2. Adaptive batch shrink + concurrency downshift on read_timeout
+    lock = threading.Lock()
+    timeout_calls = []
+
+    class ReadTimeoutClient(AtlasClient):
+        def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+            if path == "/api/atlas/v2/entity/bulk":
+                guids = [v for k, v in params if k == "guid"]
+                with lock:
+                    timeout_calls.append(list(guids))
+                if len(guids) >= 4:
+                    raise AtlasError("Read timed out", error_kind="read_timeout")
+                refs = {}
+                for g in guids:
+                    refs.update(_make_col_ref(g))
+                return {"entities": [_make_entity(g) for g in guids], "referredEntities": refs}
+            gid = path.rsplit("/", 1)[-1]
+            with lock:
+                timeout_calls.append([gid])
+            return {"entity": _make_entity(gid), "referredEntities": _make_col_ref(gid)}
+
+    rt_guids = ["t{0}".format(i) for i in range(12)]
+    rtc = ReadTimeoutClient("http://mock-atlas:31000", auth_mode="none", retry_delay_sec=0)
+    rt_recs, _ = rtc.fetch_tables_bulk(rt_guids, batch_size=4, max_workers=2)
+    assert sorted(r["guid"] for r in rt_recs) == sorted(rt_guids), rt_recs
+    tail_guids = set(["t8", "t9", "t10", "t11"])
+    tail_sizes = [len(call) for call in timeout_calls if any(g in tail_guids for g in call)]
+    assert tail_sizes and max(tail_sizes) <= 2, (tail_sizes, timeout_calls)
+
+    # 3. connection_reset single-retry recovery (no bisecting or single-entity calls)
+    reset_stats = {"bulk": 0, "single": 0}
+
+    class ResetRecoverClient(AtlasClient):
+        def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+            if path == "/api/atlas/v2/entity/bulk":
+                reset_stats["bulk"] += 1
+                if reset_stats["bulk"] == 1:
+                    raise AtlasError("RemoteDisconnected", error_kind="connection_reset")
+                guids = [v for k, v in params if k == "guid"]
+                refs = {}
+                for g in guids:
+                    refs.update(_make_col_ref(g))
+                return {"entities": [_make_entity(g) for g in guids], "referredEntities": refs}
+            reset_stats["single"] += 1
+            raise AssertionError("Unexpected single-entity call: " + path)
+
+    rr_guids = ["r0", "r1", "r2", "r3"]
+    rrc = ResetRecoverClient("http://mock-atlas:31000", auth_mode="none", retry_delay_sec=0)
+    rr_recs, rr_warns = rrc.fetch_tables_bulk(rr_guids, batch_size=4, max_workers=1)
+    assert sorted(r["guid"] for r in rr_recs) == sorted(rr_guids), rr_recs
+    assert rr_warns == [], rr_warns
+    assert reset_stats == {"bulk": 2, "single": 0}, reset_stats
+
+    # 4. unreachable skips bisecting, trips bulk circuit breaker, and prevents saving truncated snapshot
+    with tempfile.TemporaryDirectory() as tmpdir:
+        vstore = VersionStore(os.path.join(tmpdir, "versions"), dd_parser.parse_csv_text)
+        cstore = AtlasConfigStore(os.path.join(tmpdir, "versions", "atlas_config.json"))
+        cstore.save_config({
+            "atlas_url": "http://mock-atlas:31000",
+            "auth_mode": "none",
+            "databases": ["dwd_mart"],
+            "tables": {},
+            "include_lineage": False,
+            "skip_empty_tables": True,
+            "max_tables": 50,
+        })
+        unreach_stats = {"bulk": 0, "single": 0, "attempts": {}}
+        first_chunk_done = threading.Event()
+        u_lock = threading.Lock()
+        u_guids = ["u{0}".format(i) for i in range(20)]
+
+        class UnreachableClient(AtlasClient):
+            def list_tables(self, db, query="", limit=200, offset=0):
+                tbls = [{"guid": g, "schema": db, "name": g} for g in u_guids]
+                return {"database": db, "tables": tbls, "raw_count": len(tbls), "has_more": False}
+
+            def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+                if path == "/api/atlas/v2/entity/bulk":
+                    guids = tuple(v for k, v in params if k == "guid")
+                    with u_lock:
+                        unreach_stats["bulk"] += 1
+                    if "u0" in guids:
+                        refs = {}
+                        for g in guids:
+                            refs.update(_make_col_ref(g))
+                        res = {"entities": [_make_entity(g) for g in guids], "referredEntities": refs}
+                        first_chunk_done.set()
+                        return res
+                    # Ensure chunk 0 completes cleanly before subsequent chunks fail.
+                    first_chunk_done.wait(timeout=1.0)
+                    with u_lock:
+                        cnt = unreach_stats["attempts"].get(guids, 0) + 1
+                        unreach_stats["attempts"][guids] = cnt
+                    if cnt == 1:
+                        raise AtlasError("RemoteDisconnected", error_kind="connection_reset")
+                    raise AtlasError("Connection refused", error_kind="unreachable")
+                with u_lock:
+                    unreach_stats["single"] += 1
+                raise AssertionError("Unexpected single-entity call during unreachable outage: " + path)
+
+        mgr = AtlasSyncManager(
+            cstore,
+            vstore,
+            client_factory=lambda u, m: UnreachableClient(u, auth_mode=m, retry_delay_sec=0),
+        )
+        mgr.start_sync(version_label="should-not-save")
+        final_st = None
+        for _ in range(100):
+            st = mgr.get_status()
+            if st["state"] in ("succeeded", "failed", "cancelled"):
+                final_st = st
+                break
+            time.sleep(0.03)
+        assert final_st is not None and final_st["state"] == "failed", final_st
+        assert "连接中断" in (final_st["error"] or ""), final_st
+        assert unreach_stats["single"] == 0, unreach_stats
+        assert unreach_stats["bulk"] == 5, unreach_stats
+        assert vstore.list_entries() == [], vstore.list_entries()
+
+    # 5. auth (401) fails fast without bisecting
+    auth_calls = {"count": 0}
+
+    class AuthFailClient(AtlasClient):
+        def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+            auth_calls["count"] += 1
+            raise AtlasError("Atlas 认证失败 (401)", status_code=401, error_kind="auth")
+
+    afc = AuthFailClient("http://mock-atlas:31000", auth_mode="none", retry_delay_sec=0)
+    try:
+        afc.fetch_tables_bulk(["a0", "a1", "a2", "a3"], batch_size=4, max_workers=1)
+        raise AssertionError("Expected AtlasError for 401")
+    except AtlasError as exc:
+        assert exc.status_code == 401 and exc.error_kind == "auth", exc
+    assert auth_calls["count"] == 1, auth_calls
+
+    # 6. Isolated single-entity 500 error still succeeds and reports failed_table_count == 1
+    with tempfile.TemporaryDirectory() as tmpdir:
+        vstore = VersionStore(os.path.join(tmpdir, "versions"), dd_parser.parse_csv_text)
+        cstore = AtlasConfigStore(os.path.join(tmpdir, "versions", "atlas_config.json"))
+        cstore.save_config({
+            "atlas_url": "http://mock-atlas:31000",
+            "auth_mode": "none",
+            "databases": ["dwd_mart"],
+            "tables": {},
+            "include_lineage": False,
+            "skip_empty_tables": True,
+            "max_tables": 50,
+        })
+        iso_guids = ["s0", "s1", "s-bad", "s3"]
+
+        class IsolatedErrorClient(AtlasClient):
+            def list_tables(self, db, query="", limit=200, offset=0):
+                tbls = [{"guid": g, "schema": db, "name": g} for g in iso_guids]
+                return {"database": db, "tables": tbls, "raw_count": len(tbls), "has_more": False}
+
+            def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+                if path == "/api/atlas/v2/entity/bulk":
+                    guids = [v for k, v in params if k == "guid"]
+                    if "s-bad" in guids:
+                        raise AtlasError("simulated 500", status_code=500, error_kind="http")
+                    refs = {}
+                    for g in guids:
+                        refs.update(_make_col_ref(g))
+                    return {"entities": [_make_entity(g) for g in guids], "referredEntities": refs}
+                gid = path.rsplit("/", 1)[-1]
+                if gid == "s-bad":
+                    raise AtlasError("poison entity", status_code=500, error_kind="http")
+                return {"entity": _make_entity(gid), "referredEntities": _make_col_ref(gid)}
+
+        iso_mgr = AtlasSyncManager(
+            cstore,
+            vstore,
+            client_factory=lambda u, m: IsolatedErrorClient(u, auth_mode=m, retry_delay_sec=0),
+        )
+        iso_mgr.start_sync(version_label="iso-test")
+        iso_st = None
+        for _ in range(100):
+            st = iso_mgr.get_status()
+            if st["state"] in ("succeeded", "failed", "cancelled"):
+                iso_st = st
+                break
+            time.sleep(0.03)
+        assert iso_st is not None and iso_st["state"] == "succeeded", iso_st
+        assert iso_st["result"]["table_count"] == 3, iso_st["result"]
+        assert iso_st["result"]["failed_table_count"] == 1, iso_st["result"]
+        assert "拉取失败" in iso_st["message"], iso_st["message"]
+
+    # 7. Gentle low-pressure defaults and cancellable inter-batch pacing
+    assert BULK_BATCH_SIZE == 3, BULK_BATCH_SIZE
+    assert BULK_MAX_WORKERS == 1, BULK_MAX_WORKERS
+    assert LINEAGE_MAX_WORKERS == 1, LINEAGE_MAX_WORKERS
+    default_cli = _default_client_factory("http://mock-atlas:31000", "none")
+    assert default_cli.timeout == 60.0, default_cli.timeout
+    assert default_cli.lineage_timeout == 15.0, default_cli.lineage_timeout
+    assert default_cli.retry_delay_sec == 2.5, default_cli.retry_delay_sec
+    assert default_cli.request_interval_sec == 0.3, default_cli.request_interval_sec
+
+    class PacingClient(AtlasClient):
+        def _request_json(self, method, path, params=None, json_body=None, timeout=None):
+            gid = path.rsplit("/", 1)[-1]
+            return {"entity": _make_entity(gid), "referredEntities": _make_col_ref(gid)}
+
+    cancel_ev = threading.Event()
+    pc = PacingClient("http://mock-atlas:31000", auth_mode="none", request_interval_sec=5.0)
+    timer = threading.Timer(0.05, cancel_ev.set)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        p_recs, _ = pc.fetch_tables_bulk(["p0", "p1"], batch_size=1, max_workers=1, cancel_event=cancel_ev)
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5, elapsed
+    assert [r["guid"] for r in p_recs] == ["p0"], p_recs
+
+
 def main():
     test_atlas_config()
     test_kerberos_auth_init_with_mock()
     test_atlas_client_and_app_endpoints()
     test_raw_count_pagination_and_bisect_and_close()
+    test_bulk_resilience_and_circuit_breaker()
     test_lineage_circuit_breaker_and_cancel()
     test_layer_strategies_and_atlas_labels()
     test_helpers_and_node_syntax()

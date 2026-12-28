@@ -617,6 +617,9 @@
       if (r.skipped_lineage_count > 0) {
         html += '<span>跳过血缘 <b>' + r.skipped_lineage_count + '</b></span>';
       }
+      if (r.failed_table_count > 0) {
+        html += '<span>拉取失败 <b>' + r.failed_table_count + '</b></span>';
+      }
       html += '<span>耗时 <b>' + r.duration_sec + 's</b></span>';
       html += '</div>';
       if (Array.isArray(r.warnings) && r.warnings.length > 0) {
@@ -677,7 +680,7 @@
               '<label class="atlas-row-check" title="勾选后同步整个 Database">' +
                 '<input type="checkbox" data-whole-db="' + escapeHtml(db) + '"' + (wholeChecked ? " checked" : "") + ' />' +
               '</label>' +
-              '<button type="button" class="atlas-row-name mono" data-select-db="' + escapeHtml(db) + '">' + escapeHtml(db) + '</button>' +
+              '<button type="button" class="atlas-row-name mono" data-select-db="' + escapeHtml(db) + '" title="' + escapeHtml(db) + '">' + escapeHtml(db) + '</button>' +
               badge +
               '<button type="button" class="mini-link atlas-row-fetch" data-load-db="' + escapeHtml(db) + '" title="从 Atlas 获取该库的表列表">查表</button>' +
             '</div>'
@@ -737,8 +740,8 @@
           return (
             '<label class="atlas-row' + (activeWhole ? ' is-disabled' : '') + '">' +
               '<input type="checkbox" data-table-name="' + escapeHtml(t.name) + '"' + (checked ? " checked" : "") + (activeWhole ? " disabled" : "") + ' />' +
-              '<span class="atlas-row-name mono">' + escapeHtml(t.name) + '</span>' +
-              (t.comment ? '<span class="atlas-row-comment">' + escapeHtml(t.comment) + '</span>' : '') +
+              '<span class="atlas-row-name mono" title="' + escapeHtml(t.name) + '">' + escapeHtml(t.name) + '</span>' +
+              (t.comment ? '<span class="atlas-row-comment" title="' + escapeHtml(t.comment) + '">' + escapeHtml(t.comment) + '</span>' : '') +
             '</label>'
           );
         }).join("");

@@ -274,7 +274,7 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
 }
 .atlas-modal-title { font-size: 16px; font-weight: 700; }
 .atlas-modal-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-.atlas-modal-body { padding: 14px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+.atlas-modal-body { padding: 14px 20px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
 .atlas-modal-footer {
   padding: 12px 20px; border-top: 1px solid var(--border);
   display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
@@ -307,12 +307,12 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
 .atlas-chip-tbl { color: var(--dws); background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.34); cursor: pointer; }
 .atlas-chip button { border: none; background: transparent; color: inherit; cursor: pointer; font-size: 11px; padding: 0 2px; opacity: 0.8; }
 .atlas-chip button:hover { opacity: 1; }
-.atlas-picker-grid { display: grid; grid-template-columns: 300px 1fr; gap: 12px; min-height: 290px; }
+.atlas-picker-grid { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 12px; min-height: 290px; }
 .atlas-pane {
   display: flex; flex-direction: column; gap: 8px;
-  padding: 10px; border-radius: 11px; border: 1px solid var(--border); background: rgba(127, 145, 175, 0.04); min-height: 0;
+  padding: 10px; border-radius: 11px; border: 1px solid var(--border); background: rgba(127, 145, 175, 0.04); min-height: 0; min-width: 0; overflow: hidden;
 }
-.atlas-pane-title { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--text); }
+.atlas-pane-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-width: 0; overflow: hidden; font-size: 12px; font-weight: 700; color: var(--text); }
 .atlas-pane-title span { color: var(--muted); font-weight: 500; }
 .atlas-pane-tools { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .atlas-pane-tools input { flex: 1; min-width: 140px; }
@@ -329,12 +329,13 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
 .atlas-progress-meta { color: var(--muted); font-size: 11px; }
 .atlas-progress.is-cancelled { border-color: rgba(251, 191, 36, 0.42); background: rgba(251, 191, 36, 0.08); color: var(--dws); }
 .atlas-inline-banner.is-error { color: var(--ads); background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.34); }
-.atlas-list { flex: 1; min-height: 180px; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding-right: 2px; }
+.atlas-list { flex: 1; min-height: 180px; max-height: 260px; overflow-y: auto; overflow-x: hidden; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding-right: 2px; }
 .atlas-list-empty { padding: 20px 10px; text-align: center; font-size: 12px; color: var(--muted); }
 .atlas-list-empty.is-error { color: var(--ads); }
 .atlas-row {
   display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px;
   font-size: 12px; cursor: pointer; transition: background .15s; border: 1px solid transparent;
+  min-width: 0; width: 100%; flex-shrink: 0; overflow: hidden;
 }
 .atlas-row:hover { background: var(--surface-hover); }
 .atlas-row.active { background: var(--accent-soft); border-color: rgba(56, 189, 248, 0.32); }
@@ -342,11 +343,11 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
 .atlas-row-check { display: inline-flex; align-items: center; }
 .atlas-row input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; flex-shrink: 0; }
 .atlas-row-name {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-align: left; border: none; background: transparent; color: var(--text); font-size: 12px; cursor: pointer;
 }
-.atlas-row-comment { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
-.atlas-load-more { display: flex; justify-content: center; padding: 8px 0; }
+.atlas-row-comment { flex: 0 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.atlas-load-more { display: flex; justify-content: center; padding: 8px 0; flex-shrink: 0; }
 .atlas-options-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
 .atlas-field-wide { grid-column: 1 / -1; }
 .rule-field select {
@@ -374,7 +375,7 @@ mark { background: rgba(251, 191, 36, 0.35); color: inherit; padding: 0 2px; bor
   .charts-grid { grid-template-columns: 1fr; }
   .bar-row { grid-template-columns: 95px 1fr 56px; }
   .rule-grid { grid-template-columns: 1fr; }
-  .atlas-picker-grid { grid-template-columns: 1fr; }
+  .atlas-picker-grid { grid-template-columns: minmax(0, 1fr); }
   .atlas-options-grid { grid-template-columns: 1fr; }
   .danger-btn { margin-left: 0; }
 }
